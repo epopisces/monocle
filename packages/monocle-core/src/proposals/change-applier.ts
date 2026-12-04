@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isPortableNotePath } from "@monocle/contracts";
@@ -308,12 +309,17 @@ export class ChangeApplier {
       }
       return;
     }
-    const temp = join(dirname(target), `.${basename(target)}.monocle-${process.pid}.tmp`);
-    writeFileSync(temp, change.patch.content, "utf8");
+    // Unique per write, and removed on any failure so no dot-file is left for sync tools to pick up.
+    const temp = join(dirname(target), `.${basename(target)}.monocle-${randomUUID()}.tmp`);
     try {
+      writeFileSync(temp, change.patch.content, { encoding: "utf8", flag: "wx" });
       renameSync(temp, target);
     } catch (err) {
-      unlinkSync(temp);
+      try {
+        unlinkSync(temp);
+      } catch (cleanup) {
+        if ((cleanup as NodeJS.ErrnoException).code !== "ENOENT") throw cleanup;
+      }
       throw err;
     }
   }
