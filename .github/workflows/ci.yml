@@ -1,0 +1,32 @@
+# Builds and tests the Monocle workspace. The Obsidian smoke test (npm run smoke:obsidian) needs a desktop Obsidian
+# install, and its live mode spends premium requests, so it is not run here.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: npm run check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # node:sqlite (the note index) needs Node 22.5 or later.
+          node-version: "22.x"
+          cache: npm
+      - run: npm ci
+      - run: npm run check
