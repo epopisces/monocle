@@ -16,6 +16,7 @@
     "dist"
   ],
   "dependencies": {
+    "@codemirror/merge": "^6.13.0",
     "@monocle/contracts": "0.0.0"
   },
   "devDependencies": {

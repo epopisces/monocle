@@ -188,3 +188,17 @@
   color: var(--text-error);
   font-size: var(--font-ui-smaller);
 }
+
+/* Change review (IMM-55) */
+.monocle-review { display: flex; flex-direction: column; gap: var(--size-4-2); }
+.monocle-review-header { display: flex; flex-direction: column; gap: var(--size-4-1); }
+.monocle-review-position, .monocle-review-summary { color: var(--text-muted); font-size: var(--font-ui-small); }
+.monocle-review-change { display: flex; align-items: center; gap: var(--size-4-2); flex-wrap: wrap; }
+.monocle-review-operation { font-weight: var(--font-semibold); }
+.monocle-review-badge { font-size: var(--font-ui-smaller); padding: 0 var(--size-4-1); border-radius: var(--radius-s); background: var(--background-modifier-hover); }
+.monocle-review-badge[data-risk="high"], .monocle-review-status[data-status="conflicted"], .monocle-review-status[data-status="failed"] { color: var(--text-error); }
+.monocle-review-status[data-status="applied"] { color: var(--text-success); }
+.monocle-review-toolbar { display: flex; gap: var(--size-4-1); flex-wrap: wrap; }
+.monocle-review-diff { flex: 1; overflow: auto; border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); }
+.monocle-review-empty { color: var(--text-muted); padding: var(--size-4-4); }
+.monocle-review-open { margin-top: var(--size-4-1); }

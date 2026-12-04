@@ -1,5 +1,5 @@
 // Isolated Obsidian smoke test (IMM-46 connection, IMM-47 execution stream/cancel, IMM-48 note context
-// and read-only vault tools, IMM-49 execution settings, IMM-50 conversations, IMM-51 command routing, IMM-52 note creation, IMM-61 index health). Uses a temp copy of the fixture vault, a temp Electron user-data dir and a
+// and read-only vault tools, IMM-49 execution settings, IMM-50 conversations, IMM-51 command routing, IMM-52 note creation, IMM-55 change review, IMM-61 index health). Uses a temp copy of the fixture vault, a temp Electron user-data dir and a
 // temp companion data dir, so the user's Obsidian configuration, vaults and conversations are never touched. The
 // companion runs Cravat against a fake Copilot CLI unless MONOCLE_SMOKE_LIVE=1 (uses the installed, signed-in
 // Copilot CLI; costs three premium requests; skips the cancel checks).
@@ -34,12 +34,12 @@ const fakeLauncher = `
   const adapter = new CopilotCliAdapter({ command: process.execPath, args: [${JSON.stringify(join(repo, "packages/cravat/test/fixtures/fake-copilot.mjs"))}] });
   const { openIndexService } = await import(${JSON.stringify(new URL("packages/monocle-core/dist/index.js", `file:///${repo.replace(/\\/g, "/")}/`).href)});
   const index = openIndexService({ vaultRoot: ${JSON.stringify(vault)}, stateDir: ${JSON.stringify(join(work, "state"))}, excludeFolders: ["templates"] });
-  const c = await startCompanion({ adapter, index, dataDir: process.env.MONOCLE_DATA_DIR, vault: { root: ${JSON.stringify(vault)}, exclude: ["templates"] }, notes: { template: "Fixture Template", fields: { type: "capture" } } });
+  const c = await startCompanion({ adapter, index, dataDir: process.env.MONOCLE_DATA_DIR, vault: { root: ${JSON.stringify(vault)}, exclude: ["templates"] }, notes: { template: "Fixture Template", fields: { type: "capture" } }, writes: { autoApply: false } });
   console.log(JSON.stringify({ event: "listening", url: c.url, instanceId: c.health.instanceId }));
 `;
 
 function startCompanion() {
-  const indexArgs = ["--vault", vault, "--state-dir", join(work, "state"), "--exclude", "templates", "--note-template", "Fixture Template", "--note-field", "type=capture"];
+  const indexArgs = ["--vault", vault, "--state-dir", join(work, "state"), "--exclude", "templates", "--note-template", "Fixture Template", "--note-field", "type=capture", "--writes", "--review-all"];
   const args = live ? [join(repo, "packages/companion/dist/cli.js"), ...indexArgs] : ["--input-type=module", "-e", fakeLauncher];
   const child = spawn(process.execPath, args, {
     stdio: ["ignore", "pipe", "ignore"],
@@ -326,6 +326,63 @@ try {
   const { [createdPath]: _new, ...afterCreate } = noteHashes();
   check("other notes unchanged by /new-note", JSON.stringify(afterCreate) === JSON.stringify(commandNotesBefore));
   check("/new-note started no Cravat execution", (await conversationCount()) === executionsBeforeCreate);
+
+  // IMM-55: an execution's proposed changes open in a document-area CodeMirror merge view (inline and side by
+  // side), navigate within that execution only, and are accepted/rejected one by one through the companion.
+  if (!live) {
+    const reviewNotesBefore = noteHashes();
+    const homePath = join(vault, "Home.md");
+    const homeBefore = readFileSync(homePath, "utf8");
+    const homeAfter = homeBefore.replace("# Fixture vault home", "# Fixture vault home (reviewed)");
+    const propose = (args) => `[tool:monocle_changes-propose_change ${JSON.stringify(args)}]`;
+    await submit(
+      `Propose two changes. ${propose({ operation: "modify", path: "Home.md", content: homeAfter, summary: "Mark home as reviewed" })} ${propose({
+        operation: "create",
+        path: "inbox/Review Smoke.md",
+        content: "---\nid: fx-0100\ntype: capture\ntitle: Review Smoke\n---\n# Review Smoke\n",
+      })}`,
+    );
+    await until(evaluate, outputState, "completed");
+    const proposed = await evaluate(outputText);
+    check("agent proposals held for review", (proposed.match(/pending review/g) ?? []).length === 2, proposed.slice(-300));
+    const openButton = q(".monocle-live-review .monocle-review-open");
+    check("panel offers review of the execution's changes", (await until(evaluate, `${openButton}?.textContent`, "Review changes (2 pending)")) === "Review changes (2 pending)");
+    await evaluate(`${openButton}.click()`);
+    const r = (sel) => `document.querySelector('.monocle-review ${sel}')`;
+    const position = `${r(".monocle-review-position")}?.textContent ?? ''`;
+    await until(evaluate, `(${position}).startsWith('Change 1 of 2 · 2 pending')`, true);
+    check("review opens in the document area", (await evaluate("app.workspace.getLeavesOfType('monocle-review')[0]?.getRoot() === app.workspace.rootSplit")) === true);
+    check("inline diff shows old and new text",
+      (await evaluate(`(${r(".cm-deletedChunk")}?.textContent ?? '').includes('# Fixture vault home') && [...document.querySelectorAll('.monocle-review .cm-changedLine')].some(l => l.textContent.includes('(reviewed)'))`)) === true);
+    check("diff editor is read-only", (await evaluate(`${r(".cm-content")}?.getAttribute('contenteditable')`)) === "false");
+    await evaluate(`${r(".monocle-review-mode")}.click()`);
+    await until(evaluate, `!!${r(".cm-mergeView")}`, true);
+    check("side-by-side diff shows old and new",
+      (await evaluate(`${r(".cm-merge-a")}.textContent.includes('# Fixture vault home') && !${r(".cm-merge-a")}.textContent.includes('(reviewed)') && ${r(".cm-merge-b")}.textContent.includes('(reviewed)')`)) === true);
+    await evaluate(`${r(".monocle-review-next")}.click()`);
+    await until(evaluate, `(${position}).startsWith('Change 2 of 2')`, true);
+    check("next change shows the new note", (await evaluate(`${r(".monocle-review-path")}.textContent`)) === "inbox/Review Smoke.md");
+    check("navigation stops at the session's last change", (await evaluate(`${r(".monocle-review-next")}.disabled`)) === true);
+    await evaluate(`${r(".monocle-review-prev")}.click()`);
+    await until(evaluate, `(${position}).startsWith('Change 1 of 2')`, true);
+    await evaluate(`${r(".monocle-review-accept")}.click()`);
+    await until(evaluate, `(${position}).startsWith('Change 2 of 2 · 1 pending')`, true);
+    check("accepted change applied by the companion", readFileSync(homePath, "utf8") === homeAfter);
+    await evaluate(`${r(".monocle-review-reject")}.click()`);
+    await until(evaluate, `${r(".monocle-review-status")}?.textContent`, "rejected");
+    let rejectedExists = true;
+    try { readFileSync(join(vault, "inbox", "Review Smoke.md")); } catch { rejectedExists = false; }
+    check("rejected change not written", !rejectedExists);
+    const { [homePath]: _home, ...afterReview } = noteHashes();
+    const { [homePath]: _homeBefore, ...beforeReview } = reviewNotesBefore;
+    check("other notes unchanged by review", JSON.stringify(afterReview) === JSON.stringify(beforeReview));
+    const { changeSets } = await (await fetch(new URL("/v1/change-sets", companion.url))).json();
+    check("decisions persist in the companion", changeSets.length === 1 && changeSets[0].counts.applied === 1 && changeSets[0].counts.rejected === 1, JSON.stringify(changeSets[0]?.counts));
+    await evaluate("app.workspace.getLeavesOfType('monocle-review').forEach((l) => l.detach())");
+    await evaluate("app.commands.executeCommandById('monocle:review-changes')");
+    await until(evaluate, `(${position}).includes('0 pending')`, true);
+    check("palette reopens the current execution's review", true);
+  }
 
   ws.close();
   obsidian.kill();

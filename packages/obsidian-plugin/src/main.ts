@@ -16,6 +16,7 @@ import {
   EXECUTION_SETTING_NAMES,
   parseChatInput,
   type CommandDefinition,
+  type ChangeSetSummary,
   type Conversation,
   type ConversationExecution,
   type ExecutionCapabilities,
@@ -31,6 +32,8 @@ import { IndexHealthMonitor } from "./index-health.js";
 import { installIndexHealthUi, requestUrlCompanion } from "./index-ui.js";
 import { ExecutionClient, type ExecutionHandle, type FetchLike } from "./execution-client.js";
 import { CommandRunner } from "./command-runner.js";
+import { ChangeReviewClient } from "./review-session.js";
+import { MonocleReviewView, REVIEW_VIEW_TYPE } from "./review-view.js";
 
 /** Runs a registry command in the open panel; `note` is the note the command targets, if any. */
 type PanelCommand = (command: CommandDefinition, argument: string, note: ActiveNoteSnapshot | undefined) => Promise<void>;
@@ -133,9 +136,18 @@ export default class MonoclePlugin extends Plugin {
     );
 
     this.registerView(VIEW_TYPE, (leaf) => new MonoclePanelView(leaf, this));
+    this.registerView(
+      REVIEW_VIEW_TYPE,
+      (leaf) => new MonocleReviewView(leaf, { endpoint: () => this.connection.endpoint, fetch: rendererFetch }),
+    );
     this.addRibbonIcon("glasses", "Open Monocle panel", () => void this.activatePanel());
     this.addCommand({ id: "open-panel", name: "Open panel", callback: () => void this.activatePanel() });
     this.addCommand({ id: "reconnect", name: "Reconnect to companion", callback: () => void this.connection.check() });
+    this.addCommand({
+      id: "review-changes",
+      name: "Review changes from the current execution",
+      callback: () => void this.reviewCurrentExecution(),
+    });
     this.registerRegistryCommands();
     this.addSettingTab(new MonocleSettingTab(this.app, this));
   }
@@ -183,6 +195,41 @@ export default class MonoclePlugin extends Plugin {
 
   /** Set by the open panel; commands render their result or error there. */
   panelCommand: PanelCommand | undefined;
+  /** Most recent execution started from the panel in this Obsidian session. */
+  currentExecutionId: string | undefined;
+
+  reviewClient(): ChangeReviewClient {
+    return new ChangeReviewClient({ endpoint: this.connection.endpoint, fetch: rendererFetch });
+  }
+
+  /** Opens the document-area review of one execution's changes, reusing an open review tab. */
+  async openReview(executionId: string): Promise<void> {
+    const { workspace } = this.app;
+    const leaf = workspace.getLeavesOfType(REVIEW_VIEW_TYPE)[0] ?? workspace.getLeaf("tab");
+    await leaf.setViewState({ type: REVIEW_VIEW_TYPE, active: true, state: { executionId } });
+    await workspace.revealLeaf(leaf);
+  }
+
+  /**
+   * Reviews the current execution session: the panel's latest execution, else the open conversation's most
+   * recently updated change set. Never mixes in other executions (D06).
+   */
+  async reviewCurrentExecution(): Promise<void> {
+    let executionId = this.currentExecutionId;
+    if (executionId === undefined) {
+      const conversationId = this.storedConversationId();
+      try {
+        executionId = conversationId ? (await this.reviewClient().list({ conversationId }))[0]?.executionId : undefined;
+      } catch {
+        executionId = undefined;
+      }
+    }
+    if (executionId === undefined) {
+      new Notice("Monocle: no execution with changes to review");
+      return;
+    }
+    await this.openReview(executionId);
+  }
 
   /**
    * Runs a registry command from any surface. `note` defaults to the last focused Markdown note; pass `null`
@@ -358,6 +405,7 @@ class MonoclePanelView extends ItemView {
     const execSession = chat.createDiv({ cls: "monocle-execution-session" });
     const execError = chat.createDiv({ cls: "monocle-execution-error" });
     const output = chat.createDiv({ cls: "monocle-output" });
+    const liveReview = chat.createDiv({ cls: "monocle-live-review" });
     cancel.disabled = true;
     execError.hide();
 
@@ -389,12 +437,36 @@ class MonoclePanelView extends ItemView {
     const clearLive = () => {
       liveExecutionId = undefined;
       output.empty();
+      liveReview.empty();
       delete output.dataset.state;
       meta.setText("");
       execSession.setText("");
       execError.hide();
     };
-    const renderTurn = async (execution: ConversationExecution) => {
+    /** "Review changes" entry for an execution that proposed changes (IMM-55). */
+    const reviewButton = (parent: HTMLElement, summary: ChangeSetSummary | undefined) => {
+      if (!summary) return;
+      const total = Object.values(summary.counts).reduce((a, b) => a + b, 0);
+      if (total === 0) return;
+      const pending = summary.counts.pending;
+      const b = parent.createEl("button", {
+        cls: `monocle-review-open${pending > 0 ? " mod-cta" : ""}`,
+        text: pending > 0 ? `Review changes (${pending} pending)` : `Review changes (${total})`,
+        attr: { "data-execution-id": summary.executionId },
+      });
+      b.addEventListener("click", () => void this.plugin.openReview(summary.executionId));
+    };
+    const showLiveReview = async (executionId: string) => {
+      let summary: ChangeSetSummary | undefined;
+      try {
+        summary = (await this.plugin.reviewClient().list({ executionId }))[0];
+      } catch {
+        return;
+      }
+      liveReview.empty();
+      reviewButton(liveReview, summary);
+    };
+    const renderTurn = async (execution: ConversationExecution, changes: ChangeSetSummary | undefined) => {
       const turn = transcript.createDiv({ cls: "monocle-turn", attr: { "data-status": execution.status } });
       turn.createDiv({ cls: "monocle-turn-prompt", text: execution.prompt });
       const response = turn.createDiv({ cls: "monocle-turn-response" });
@@ -405,6 +477,7 @@ class MonoclePanelView extends ItemView {
       if (execution.status === "interrupted") details.push("the companion stopped before it finished");
       turn.createDiv({ cls: "monocle-turn-meta", text: details.filter(Boolean).join(" · ") });
       if (execution.error) turn.createDiv({ cls: "monocle-turn-error", text: `${execution.error.code}: ${execution.error.message}` });
+      reviewButton(turn, changes);
     };
     /** Reloads the conversation list and the open conversation's transcript from the companion. */
     const refresh = async () => {
@@ -413,9 +486,11 @@ class MonoclePanelView extends ItemView {
       const client = conversationsClient();
       let summaries;
       let conversation: Conversation | undefined;
+      let changeSets: readonly ChangeSetSummary[] = [];
       try {
         summaries = await client.list();
         conversation = summaries && conversationId !== undefined ? await client.get(conversationId) : undefined;
+        if (conversation) changeSets = await this.plugin.reviewClient().list({ conversationId: conversation.id });
       } catch {
         return;
       }
@@ -428,7 +503,9 @@ class MonoclePanelView extends ItemView {
       picker.value = conversationId ?? "";
       transcript.empty();
       for (const execution of conversation?.executions ?? []) {
-        if (execution.executionId !== liveExecutionId) await renderTurn(execution);
+        if (execution.executionId !== liveExecutionId) {
+          await renderTurn(execution, changeSets.find((s) => s.executionId === execution.executionId));
+        }
       }
     };
     picker.addEventListener("change", () => {
@@ -456,6 +533,7 @@ class MonoclePanelView extends ItemView {
       liveExecutionId = undefined;
       void refresh();
       output.empty();
+      liveReview.empty();
       output.dataset.state = "running";
       delete meta.dataset.executionId;
       execError.hide();
@@ -477,6 +555,7 @@ class MonoclePanelView extends ItemView {
         meta.dataset.executionId = event.executionId;
         if (event.type === "started") {
           liveExecutionId = event.executionId;
+          this.plugin.currentExecutionId = event.executionId;
           if (event.conversationId !== undefined && event.conversationId !== conversationId) adopt(event.conversationId);
           const applied = Object.entries(event.settings ?? {}).map(([k, v]) => `${k}=${v}`);
           meta.setText(`Execution ${event.executionId} · ${[event.provider, ...applied].join(" · ")} · running`);
@@ -496,6 +575,7 @@ class MonoclePanelView extends ItemView {
       }
       active = undefined;
       sync();
+      if (liveExecutionId !== undefined) void showLiveReview(liveExecutionId);
       void refresh();
     };
     let commandRunning = false;

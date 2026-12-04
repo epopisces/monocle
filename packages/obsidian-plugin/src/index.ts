@@ -24,6 +24,14 @@ export {
   type FetchLike,
 } from "./execution-client.js";
 export { buildExecutionContext, type ActiveNoteSnapshot, type ContextChoices } from "./context.js";
+export {
+  ChangeReviewClient,
+  ReviewSession,
+  reviewDocuments,
+  type ChangeReviewClientOptions,
+  type ReviewDecision,
+  type ReviewDocuments,
+} from "./review-session.js";
 export { CommandRunner, type CommandInvocation, type CommandOutcome, type CommandRunnerOptions } from "./command-runner.js";
 
 export const packageDescriptor: PackageDescriptor = {

@@ -18,7 +18,23 @@ export async function bundle({ outDir }) {
     format: "cjs",
     platform: "browser",
     target: "es2022",
-    external: ["obsidian", "electron", "@codemirror/*", "@lezer/*"],
+    // Obsidian provides these CodeMirror 6 modules to plugins; sharing its instances is required for editor
+    // extensions to work. Other CodeMirror packages (e.g. @codemirror/merge) are bundled.
+    external: [
+      "obsidian",
+      "electron",
+      "@codemirror/autocomplete",
+      "@codemirror/collab",
+      "@codemirror/commands",
+      "@codemirror/language",
+      "@codemirror/lint",
+      "@codemirror/search",
+      "@codemirror/state",
+      "@codemirror/view",
+      "@lezer/common",
+      "@lezer/highlight",
+      "@lezer/lr",
+    ],
     // Bundle workspace contracts from source so the bundle does not depend on a prior tsc build.
     alias: { "@monocle/contracts": join(pkgDir, "..", "contracts", "src", "index.ts") },
     logLevel: "warning",
