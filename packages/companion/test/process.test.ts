@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -26,7 +26,7 @@ afterEach(() => {
   for (const c of children.splice(0)) c.kill();
 });
 
-type Launched = { child: ChildProcess; url: string; tokenFile: string; line: string };
+type Launched = { child: ChildProcess; url: string; tokenFile: string; stateDir?: string; line: string };
 
 function launch(port: number, args: string[] = []): Promise<Launched> {
   const child = spawn(process.execPath, [cli, "--port", String(port), ...args], {
@@ -37,8 +37,10 @@ function launch(port: number, args: string[] = []): Promise<Launched> {
   return new Promise((resolve, reject) => {
     child.once("exit", (code) => reject(new Error(`companion exited early with ${code}`)));
     createInterface({ input: child.stdout! }).on("line", (line) => {
-      const msg = JSON.parse(line) as { event?: string; url?: string; tokenFile?: string };
-      if (msg.event === "listening" && msg.url) resolve({ child, url: msg.url, tokenFile: msg.tokenFile ?? "", line });
+      const msg = JSON.parse(line) as { event?: string; url?: string; tokenFile?: string; stateDir?: string };
+      if (msg.event === "listening" && msg.url) {
+        resolve({ child, url: msg.url, tokenFile: msg.tokenFile ?? "", ...(msg.stateDir && { stateDir: msg.stateDir }), line });
+      }
     });
   });
 }
@@ -119,6 +121,24 @@ describe("companion process with a vault", () => {
       });
       expect(result.status).toBe(2);
       expect(result.stderr).toMatch(/apiToken looks like a secret/);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("keeps the index state with the rest of its machine-local data by default", async () => {
+    const work = mkdtempSync(join(tmpdir(), "monocle-companion-state-"));
+    try {
+      const vault = join(work, "vault");
+      const data = join(work, "data");
+      cpSync(join(repoRoot, "fixtures", "vault"), vault, { recursive: true });
+      const launched = await launch(0, ["--vault", vault, "--data-dir", data, "--exclude", "templates"]);
+      expect(await getAuthed(launched, INDEX_HEALTH_PATH)).toMatchObject({ level: "healthy" });
+      expect(dirname(launched.stateDir!)).toBe(join(data, "state"));
+      expect(readdirSync(join(data, "state"))).toEqual([expect.stringMatching(/^[0-9a-f]{16}$/)]);
+      expect(readdirSync(launched.stateDir!).length).toBeGreaterThan(0);
+      launched.child.kill();
+      await exited(launched.child);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

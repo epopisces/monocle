@@ -81,7 +81,7 @@ The following settings are host-only. Writes are opt-in per host.
 | `host` / `port` | Loopback addresses only |
 | `dataDir` | Conversations, proposals, `mutations.jsonl` and `companion-token` |
 | `vault` | Path to the vault |
-| `stateDir` | Derived SQLite and semantic indexes |
+| `stateDir` | Derived SQLite and semantic indexes; default `<dataDir>/state/<vault hash>`, so all machine-local Monocle state is in one place to back up or wipe. Older builds used `~/.monocle/state/<vault hash>`: the companion logs a hint if that exists, and it can be deleted (the index rebuilds) |
 | `semantic` | Includes any `apiKey` |
 | `notes.renderer` / `notes.rendererArgs` | External note renderer |
 | `writes.enabled` | Writes are opt-in per host |

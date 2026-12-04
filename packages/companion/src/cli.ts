@@ -8,7 +8,7 @@
  * --data-dir <dir> (or MONOCLE_DATA_DIR) holds machine-local conversations (never inside a synced vault; default
  * %LOCALAPPDATA%\Monocle, ~/Library/Application Support/Monocle or $XDG_STATE_HOME/monocle);
  * --vault <dir> (or MONOCLE_VAULT) enables the derived indexes and lets the agent read that vault through
- * read-only tools, with --state-dir <dir> (host-local, default ~/.monocle/state/<vault hash>), repeatable
+ * read-only tools, with --state-dir <dir> (host-local, default <data dir>/state/<vault hash>), repeatable
  * --exclude <vault-relative folder or note> (not indexed, never sent to or readable by the agent), and
  * --semantic-config <json file>.
  * --note-template <name> enables /new-note (a template in the vault's Obsidian templates folder), with optional
@@ -19,6 +19,7 @@
  * paths whose changes always need review. Excluded paths are never written.
  */
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -79,11 +80,18 @@ function noteOptions(): CompanionNotesOptions | undefined {
 }
 const notes = noteOptions();
 
-function openIndex(vaultArg: string): IndexService {
-  const vaultRoot = resolve(vaultArg);
-  const stateDir =
-    settings.stateDir ??
-    join(homedir(), ".monocle", "state", createHash("sha256").update(vaultRoot).digest("hex").slice(0, 16));
+/** Derived index state lives with the rest of the machine-local data unless --state-dir says otherwise. */
+function indexStateDir(vaultRoot: string): string {
+  if (settings.stateDir) return resolve(settings.stateDir);
+  const vaultHash = createHash("sha256").update(vaultRoot).digest("hex").slice(0, 16);
+  const legacy = join(homedir(), ".monocle", "state", vaultHash);
+  if (existsSync(legacy)) {
+    console.error(`Monocle: index state now lives under ${join(dataDir, "state")}; the old ${legacy} is no longer used and can be deleted.`);
+  }
+  return join(dataDir, "state", vaultHash);
+}
+
+function openIndex(vaultRoot: string, stateDir: string): IndexService {
   return openIndexService({
     vaultRoot,
     stateDir,
@@ -95,7 +103,8 @@ function openIndex(vaultArg: string): IndexService {
 let index: IndexService | undefined;
 try {
   const vault = settings.vault;
-  index = vault ? openIndex(vault) : undefined;
+  const stateDir = vault ? indexStateDir(resolve(vault)) : undefined;
+  index = vault ? openIndex(resolve(vault), stateDir!) : undefined;
   const companion = await startCompanion({
     ...(settings.host && { host: settings.host }),
     ...(settings.port !== undefined && { port: settings.port }),
@@ -118,6 +127,7 @@ try {
       url: companion.url,
       instanceId: companion.health.instanceId,
       dataDir,
+      ...(stateDir && { stateDir }),
       // Where the plugin's credential lives (never the credential itself: stdout may be logged).
       ...(companion.authTokenFile && { tokenFile: companion.authTokenFile }),
       ...(settings.sources.hostConfig && { hostConfig: settings.sources.hostConfig }),
