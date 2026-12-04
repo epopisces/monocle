@@ -11,6 +11,9 @@
  * --note-template <name> enables /new-note (a template in the vault's Obsidian templates folder), with optional
  * --note-folder <vault-relative folder>, repeatable --note-field <key=value>, and --note-renderer <executable> plus
  * repeatable --note-renderer-arg <arg> to render through an external script (e.g. Curator's create-obsidian-note).
+ * --writes lets the agent propose managed changes to the vault (D06): low-risk ones are applied, risky ones wait for
+ * review; --review-all holds every change for review, and repeatable --sensitive <vault-relative folder or note> marks
+ * paths whose changes always need review. Excluded paths are never written.
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -42,6 +45,9 @@ const { values } = parseArgs({
     "note-field": { type: "string", multiple: true },
     "note-renderer": { type: "string" },
     "note-renderer-arg": { type: "string", multiple: true },
+    writes: { type: "boolean" },
+    "review-all": { type: "boolean" },
+    sensitive: { type: "string", multiple: true },
   },
   strict: true,
 });
@@ -105,6 +111,13 @@ try {
     ...(index && { index }),
     ...(vault && { vault: { root: resolve(vault), exclude: values.exclude ?? [] } }),
     ...(notes && { notes }),
+    ...(values.writes && {
+      writes: {
+        autoApply: !values["review-all"],
+        exclude: values.exclude ?? [],
+        sensitive: values.sensitive ?? [],
+      },
+    }),
     dataDir,
   });
   // One JSON line on stdout so supervisors and tests can discover the bound URL.

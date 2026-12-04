@@ -12,8 +12,8 @@ export class McpTestClient {
   private nextId = 1;
   private readonly pending = new Map<number, (msg: { result?: unknown; error?: { message: string } }) => void>();
 
-  constructor(command: string, args: readonly string[]) {
-    this.child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"] });
+  constructor(command: string, args: readonly string[], env?: Readonly<Record<string, string>>) {
+    this.child = spawn(command, args, { stdio: ["pipe", "pipe", "inherit"], ...(env && { env: { ...process.env, ...env } }) });
     createInterface({ input: this.child.stdout! }).on("line", (line) => {
       const msg = JSON.parse(line) as { id: number; result?: unknown; error?: { message: string } };
       this.pending.get(msg.id)?.(msg);

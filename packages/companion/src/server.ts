@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -6,12 +6,14 @@ import {
   ALLOWED_CLIENT_ORIGINS,
   CAPABILITIES_PATH,
   CHANGE_SETS_PATH,
+  CHANGES_PATH,
   COMMANDS_PATH,
   COMPANION_SERVICE_ID,
   CONVERSATIONS_PATH,
   CONTRACT_VERSION,
   DEFAULT_COMPANION_HOST,
   DEFAULT_COMPANION_PORT,
+  EXECUTION_TOKEN_HEADER,
   EXECUTION_STREAM_CONTENT_TYPE,
   EXECUTIONS_PATH,
   HEALTH_PATH,
@@ -20,17 +22,33 @@ import {
   isLoopbackHostname,
   isTerminalExecutionEvent,
   parseExecutionRequest,
+  type ChangeDecisionResponse,
+  type ChangeRejectionCode,
   type ChangeSetListResponse,
+  type ProposeChangeRequest,
   type Conversation,
   type ConversationListResponse,
   type ExecutionError,
   type HealthResponse,
   type ProviderSessionInfo,
 } from "@monocle/contracts";
-import { ConversationStore, ProposalStore, conversationTitle, type IndexService } from "@monocle/core";
+import {
+  CHANGE_MCP_SERVER_NAME,
+  CHANGE_MCP_STDIO_ENTRY,
+  CHANGE_TOOL_NAMES,
+  ChangeApplier,
+  ChangeRejectedError,
+  ConversationStore,
+  EXECUTION_TOKEN_ENV,
+  MutationLog,
+  ProposalStore,
+  conversationTitle,
+  type IndexService,
+  type WritePolicy,
+} from "@monocle/core";
 import { handleIndexRoute, INDEX_ROUTE_PREFIX } from "./index-routes.js";
 import { handleCommandRoute, planAgenticCommand, type CompanionNotesOptions } from "./command-routes.js";
-import { CopilotCliAdapter, ExecutionManager, type ProviderAdapter } from "@monocle/cravat";
+import { CopilotCliAdapter, ExecutionManager, type ExecutionToolset, type ProviderAdapter } from "@monocle/cravat";
 import { ContextError, prepareExecution, type CompanionVaultOptions, type PreparedExecution } from "./context.js";
 
 export interface CompanionOptions {
@@ -51,6 +69,13 @@ export interface CompanionOptions {
    * in memory and lost when the companion stops.
    */
   readonly dataDir?: string;
+  /**
+   * Lets agents propose managed changes to the vault of `index` under this policy (IMM-54, D06): executions get the
+   * `monocle_changes` tools and `/v1/changes` decisions are accepted. Omitted: the agent can only read.
+   */
+  readonly writes?: WritePolicy;
+  /** Launch command for the change MCP server; defaults to the built `@monocle/core` entry. For tests. */
+  readonly changeToolServer?: { readonly command: string; readonly args: readonly string[] };
 }
 
 export interface RunningCompanion {
@@ -59,6 +84,8 @@ export interface RunningCompanion {
   readonly health: HealthResponse;
   /** Session-scoped change proposals (IMM-53), persisted under `dataDir`. In-process API for guarded mutation. */
   readonly proposals: ProposalStore;
+  /** Managed mutation records (IMM-54), persisted as `mutations.jsonl` under `dataDir`. */
+  readonly mutations: MutationLog;
   close(): Promise<void>;
 }
 
@@ -67,6 +94,17 @@ const MAX_BODY_BYTES = (MAX_PROMPT_LENGTH + MAX_CONTEXT_LENGTH) * 4 + 64_000;
 const CANCEL_PATH = new RegExp(`^${EXECUTIONS_PATH}/([^/]+)/cancel$`);
 const CONVERSATION_PATH = new RegExp(`^${CONVERSATIONS_PATH}/([^/]+)$`);
 const CHANGE_SET_PATH = new RegExp(`^${CHANGE_SETS_PATH}/([^/]+)$`);
+const CHANGE_DECISION_PATH = new RegExp(`^${CHANGES_PATH}/([^/]+)/(apply|reject)$`);
+
+const REJECTION_STATUS: Record<ChangeRejectionCode, number> = {
+  invalid_change: 400,
+  missing_id: 400,
+  frontmatter_invalid: 400,
+  not_permitted: 403,
+  not_found: 404,
+  path_exists: 409,
+  duplicate_id: 409,
+};
 
 function hostnameOf(hostHeader: string | undefined): string | undefined {
   if (!hostHeader) return undefined;
@@ -85,6 +123,26 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 const sendError = (res: ServerResponse, status: number, error: ExecutionError) => sendJson(res, status, { error });
 
 class BodyTooLarge extends Error {}
+
+/** Validates an agent's `POST /v1/changes` body; returns the reason when it is malformed. */
+function parseProposeChange(body: unknown): ProposeChangeRequest | string {
+  if (typeof body !== "object" || body === null) return "body must be a JSON object";
+  const { operation, path, content, summary, risk } = body as Record<string, unknown>;
+  if (operation !== "create" && operation !== "modify" && operation !== "delete") return "operation must be create, modify or delete";
+  if (typeof path !== "string" || !path) return "path must be a vault-relative note path";
+  if (operation === "delete" ? content !== undefined : typeof content !== "string") {
+    return operation === "delete" ? "delete takes no content" : `${operation} needs the complete note content`;
+  }
+  if (summary !== undefined && typeof summary !== "string") return "summary must be a string";
+  if (risk !== undefined && risk !== "low" && risk !== "high") return "risk must be low or high";
+  return {
+    operation,
+    path,
+    ...(typeof content === "string" && { content }),
+    ...(summary !== undefined && { summary }),
+    ...(risk !== undefined && { risk }),
+  };
+}
 
 async function readBody(req: IncomingMessage): Promise<string> {
   let size = 0;
@@ -141,6 +199,7 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
   if (options.vault && !statSync(options.vault.root, { throwIfNoEntry: false })?.isDirectory()) {
     throw new Error(`Vault folder not found: ${options.vault.root}`);
   }
+  if (options.writes && !options.index) throw new Error("Managed writes need the vault index");
 
   const health: HealthResponse = {
     service: COMPANION_SERVICE_ID,
@@ -155,6 +214,81 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     ...(options.dataDir !== undefined && { dir: options.dataDir }),
   });
   const proposals = await ProposalStore.open({ ...(options.dataDir !== undefined && { dir: options.dataDir }) });
+  const mutations = await MutationLog.open({ ...(options.dataDir !== undefined && { dir: options.dataDir }) });
+  const index = options.index;
+  const changes =
+    options.writes && index
+      ? new ChangeApplier({
+          index: index.noteIndex,
+          proposals,
+          mutations,
+          policy: options.writes,
+          reconcile: () => void index.reconcile(),
+          reindexNote: (path) => void index.reindexNote(path),
+        })
+      : undefined;
+  /** Per-execution secrets handed to the agent's change toolset; a proposal is attributed to the execution it names. */
+  const executionTokens = new Map<string, { executionId: string; conversationId: string }>();
+  let baseUrl = "";
+
+  function changeToolset(token: string): ExecutionToolset["mcpServers"][number] {
+    const launch = options.changeToolServer ?? { command: process.execPath, args: [CHANGE_MCP_STDIO_ENTRY] };
+    return {
+      name: CHANGE_MCP_SERVER_NAME,
+      command: launch.command,
+      args: [...launch.args, "--companion", baseUrl],
+      env: { [EXECUTION_TOKEN_ENV]: token },
+      tools: [...CHANGE_TOOL_NAMES],
+    };
+  }
+
+  async function decideChange(req: IncomingMessage, res: ServerResponse, decide: () => ChangeDecisionResponse): Promise<void> {
+    // Requiring JSON forces a CORS preflight for browser callers, so a web page cannot fire a "simple" POST.
+    if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+      req.resume();
+      return sendJson(res, 415, { error: { code: "invalid_change", message: "content-type must be application/json" } });
+    }
+    try {
+      await readBody(req);
+    } catch {
+      return sendJson(res, 413, { error: { code: "invalid_change", message: "request body too large" } });
+    }
+    try {
+      sendJson(res, 200, decide());
+    } catch (err) {
+      if (!(err instanceof ChangeRejectedError)) throw err;
+      // The change exists (checked by the router), so `invalid_change` here means it was already decided.
+      const status = err.code === "invalid_change" ? 409 : REJECTION_STATUS[err.code];
+      sendJson(res, status, { error: { code: err.code, message: err.message } });
+    }
+  }
+
+  async function proposeChange(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const token = req.headers[EXECUTION_TOKEN_HEADER];
+    const owner = typeof token === "string" ? executionTokens.get(token) : undefined;
+    if (!owner) {
+      req.resume();
+      return sendJson(res, 401, { error: { code: "not_permitted", message: "proposals need a running execution's token" } });
+    }
+    if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+      req.resume();
+      return sendJson(res, 415, { error: { code: "invalid_change", message: "content-type must be application/json" } });
+    }
+    let body: unknown;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return sendJson(res, 400, { error: { code: "invalid_change", message: "request body is not valid JSON" } });
+    }
+    const input = parseProposeChange(body);
+    if (typeof input === "string") return sendJson(res, 400, { error: { code: "invalid_change", message: input } });
+    try {
+      sendJson(res, 200, changes!.propose({ ...input, ...owner }));
+    } catch (err) {
+      if (!(err instanceof ChangeRejectedError)) throw err;
+      sendJson(res, REJECTION_STATUS[err.code], { error: { code: err.code, message: err.message } });
+    }
+  }
 
   async function startExecution(req: IncomingMessage, res: ServerResponse): Promise<void> {
     // Requiring JSON forces a CORS preflight for browser callers, so a web page cannot fire a "simple" POST.
@@ -196,10 +330,14 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
 
     const plan = planResume(conversation, cravat.providerId);
+    const token = changes ? randomBytes(32).toString("base64url") : undefined;
+    const tools: ExecutionToolset | undefined =
+      token !== undefined ? { mcpServers: [...(prepared.tools?.mcpServers ?? []), changeToolset(token)] } : prepared.tools;
     const execution = cravat.start(prepared.request, {
       ...(plan.resumeId !== undefined && { resumeProviderSessionId: plan.resumeId }),
-      tools: prepared.tools,
+      ...(tools && { tools }),
     });
+    if (token !== undefined) executionTokens.set(token, { executionId: execution.id, conversationId: conversation.id });
     conversations.beginExecution(conversation.id, {
       executionId: execution.id,
       provider: cravat.providerId,
@@ -235,6 +373,7 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
       }
       if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`);
     }
+    if (token !== undefined) executionTokens.delete(token);
     res.end();
   }
 
@@ -308,6 +447,25 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
       });
       return;
     }
+    const decision = req.method === "POST" ? CHANGE_DECISION_PATH.exec(path) : null;
+    if ((req.method === "POST" && path === CHANGES_PATH) || decision) {
+      const failed = (err: unknown) => {
+        if (!res.headersSent) sendJson(res, 500, { error: { code: "invalid_change", message: String(err) } });
+        else res.destroy();
+      };
+      if (!changes) {
+        req.resume();
+        return sendJson(res, 403, { error: { code: "not_permitted", message: "managed writes are not enabled in this companion" } });
+      }
+      if (!decision) return void proposeChange(req, res).catch(failed);
+      const changeId = decodeURIComponent(decision[1]!);
+      if (!proposals.getChange(changeId)) {
+        req.resume();
+        return sendJson(res, 404, { error: { code: "not_found", message: "no change with that ID" } });
+      }
+      const decide = decision[2] === "apply" ? () => changes.apply(changeId) : () => changes.reject(changeId);
+      return void decideChange(req, res, decide).catch(failed);
+    }
     const cancel = req.method === "POST" ? CANCEL_PATH.exec(path) : null;
     if (cancel) {
       req.resume();
@@ -329,15 +487,17 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
 
   const address = server.address() as AddressInfo;
   const urlHost = address.family === "IPv6" ? `[${address.address}]` : address.address;
+  baseUrl = `http://${urlHost}:${address.port}`;
   return {
-    url: `http://${urlHost}:${address.port}`,
+    url: baseUrl,
     health,
     proposals,
+    mutations,
     close: () =>
       new Promise<void>((resolve, reject) => {
         cravat.cancelAll();
         server.close((err) => (err ? reject(err) : resolve()));
         server.closeAllConnections();
-      }).then(() => Promise.all([conversations.close(), proposals.close()]).then(() => undefined)),
+      }).then(() => Promise.all([conversations.close(), proposals.close(), mutations.flush()]).then(() => undefined)),
   };
 }

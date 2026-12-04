@@ -111,6 +111,89 @@ export interface ChangeSetListResponse {
   readonly changeSets: readonly ChangeSetSummary[];
 }
 
+// --- Guarded application (IMM-54) ---------------------------------------------------------------------------
+
+/** `POST` here (agent toolset only, with {@link EXECUTION_TOKEN_HEADER}) to propose a change: {@link ProposeChangeRequest}. */
+export const CHANGES_PATH = "/v1/changes";
+/** Header carrying the per-execution secret the companion gives the agent's change toolset. */
+export const EXECUTION_TOKEN_HEADER = "x-monocle-execution-token";
+
+export function changePath(changeId: string): string {
+  return `${CHANGES_PATH}/${encodeURIComponent(changeId)}`;
+}
+/** `POST` (JSON body `{}`) approves and applies one pending change: {@link ChangeDecisionResponse}. */
+export function changeApplyPath(changeId: string): string {
+  return `${changePath(changeId)}/apply`;
+}
+/** `POST` (JSON body `{}`) rejects one pending change: {@link ChangeDecisionResponse}. */
+export function changeRejectPath(changeId: string): string {
+  return `${changePath(changeId)}/reject`;
+}
+
+/** What an agent sends to propose a change; the companion reads the base note itself. */
+export interface ProposeChangeRequest {
+  readonly operation: ChangeOperation;
+  readonly path: string;
+  /** Full proposed note content (`create`, `modify`). */
+  readonly content?: string;
+  readonly summary?: string;
+  /** The agent may raise the risk to `high`; it can never lower the policy's classification. */
+  readonly risk?: ChangeRisk;
+}
+
+/**
+ * - `applied`: written to the vault (auto-applied low-risk change, or an approved one);
+ * - `pending`: recorded for review;
+ * - `rejected` / `conflicted` / `failed`: see {@link ChangeStatus}.
+ */
+export type ChangeOutcome = "applied" | "pending" | "rejected" | "conflicted" | "failed";
+
+/** Body of `POST {@link CHANGES_PATH}`, `.../apply` and `.../reject`. */
+export interface ChangeDecisionResponse {
+  readonly change: ChangeProposal;
+  readonly outcome: ChangeOutcome;
+  /** Why the change was classified high-risk, or why it conflicted/failed. */
+  readonly reasons: readonly string[];
+}
+
+/** Why a proposal was refused outright (nothing recorded) or why an approved change failed validation. */
+export type ChangeRejectionCode =
+  | "invalid_change"
+  | "not_permitted"
+  | "path_exists"
+  | "not_found"
+  | "duplicate_id"
+  | "missing_id"
+  | "frontmatter_invalid";
+
+/** Who decided: the agent's own low-risk auto-apply, or the user. */
+export type MutationActor = "agent" | "user";
+export type MutationDecision = "auto-applied" | "approved" | "rejected" | "conflicted" | "failed";
+
+/**
+ * Lightweight managed mutation record (D06 "minimal change history"): one per decision on a change. Not an audit
+ * subsystem; Git/filesystem history stays the version history. Hashes are {@link ContentHash}es of the note before
+ * and after (null = absent); a rejected/conflicted/failed change has `afterHash` equal to the untouched note.
+ */
+export interface MutationRecord {
+  readonly id: string;
+  readonly at: string;
+  readonly changeId: string;
+  readonly changeSetId: string;
+  readonly executionId: string;
+  readonly conversationId?: string;
+  readonly actor: MutationActor;
+  readonly decision: MutationDecision;
+  readonly operation: ChangeOperation;
+  readonly path: string;
+  readonly noteId?: string;
+  readonly beforeHash: ContentHash | null;
+  readonly afterHash: ContentHash | null;
+  readonly reasons?: readonly string[];
+  /** Vault Git `HEAD` commit at decision time, when the vault is a Git work tree. */
+  readonly gitRef?: string;
+}
+
 /** Vault-relative, `/`-separated `.md` path without drive, root, empty, `.` or `..` segments. */
 export function isPortableNotePath(path: string): boolean {
   if (!path.toLowerCase().endsWith(".md") || /^[a-zA-Z]:|\\|^\//.test(path)) return false;
