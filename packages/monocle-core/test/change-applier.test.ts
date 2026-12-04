@@ -76,20 +76,105 @@ describe("change applier", () => {
     ]);
   });
 
-  it("marks an approved change conflicted, without writing, when the note changed since it was proposed", () => {
+  it("rebases an approved but stale change into a new pending successor instead of writing it", () => {
     const path = "people/Ada Example.md";
-    const proposed = applier().propose({ ...session, operation: "modify", path, content: newNote("fx-0001", "Replaced") });
+    const sentence = "Synthetic person. Leads [[Project Lantern]] and proposed [[2026-01 Adopt Fixture Vaults|the fixture decision]].";
+    const original = read(path);
+    const proposed = applier().propose({
+      ...session,
+      operation: "modify",
+      path,
+      content: original.replace(sentence, "Synthetic person who leads [[Project Lantern]]."),
+    });
+    const edited = original.replace("  - fixture\n", "  - fixture\n  - reviewed\n");
+    writeFileSync(join(vault, path), edited);
+
+    const result = applier().apply(proposed.change.id);
+
+    expect(result).toMatchObject({ outcome: "superseded", change: { id: proposed.change.id, status: "superseded" } });
+    expect(read(path)).toBe(edited);
+    const merged = edited.replace(sentence, "Synthetic person who leads [[Project Lantern]].");
+    expect(result.successor).toMatchObject({
+      status: "pending",
+      predecessorId: proposed.change.id,
+      changeSetId: proposed.change.changeSetId,
+      executionId: "exec-1",
+      operation: "modify",
+      path,
+      base: { hash: contentHash(edited), content: edited },
+      patch: { format: "replace", content: merged },
+    });
+    expect(result.successor!.id).not.toBe(proposed.change.id);
+    expect(mutations.list()).toEqual([
+      expect.objectContaining({ changeId: proposed.change.id, decision: "superseded", actor: "user", beforeHash: contentHash(edited), afterHash: contentHash(edited) }),
+    ]);
+
+    expect(applier().apply(result.successor!.id)).toMatchObject({ outcome: "applied", change: { status: "applied" } });
+    expect(read(path)).toBe(merged);
+  });
+
+  it("never auto-applies a rebased successor, even when it is low-risk and auto-apply is on", () => {
+    const path = "people/Ada Example.md";
+    const original = read(path);
+    const proposed = applier({ autoApply: false }).propose({ ...session, operation: "modify", path, content: `${original}\nAppended by the agent.\n` });
+    const edited = original.replace("# Ada Example\n", "# Ada Example (edited)\n");
+    writeFileSync(join(vault, path), edited);
+
+    const result = applier().apply(proposed.change.id);
+
+    expect(result.outcome).toBe("superseded");
+    expect(result.successor).toMatchObject({ status: "pending", risk: "low", patch: { content: `${edited}\nAppended by the agent.\n` } });
+    expect(read(path)).toBe(edited);
+  });
+
+  it("keeps an ambiguous rebase pending with both versions marked, and refuses to apply it until resolved", () => {
+    const path = "people/Ada Example.md";
+    const original = read(path);
+    const proposed = applier().propose({ ...session, operation: "modify", path, content: original.replace("Synthetic person.", "Agent wording.") });
+    const edited = original.replace("Synthetic person.", "User wording.");
+    writeFileSync(join(vault, path), edited);
+
+    const result = applier().apply(proposed.change.id);
+
+    expect(result).toMatchObject({ outcome: "superseded", change: { status: "superseded" } });
+    expect(result.successor).toMatchObject({ status: "pending", risk: "high", base: { hash: contentHash(edited) } });
+    const after = (result.successor!.patch as { content: string }).content;
+    expect(after).toContain("<<<<<<< current note\nUser wording.");
+    expect(after).toContain("=======\nAgent wording.");
+    expect(after).toContain(">>>>>>> proposed change\n");
+    expect(result.reasons).toEqual(expect.arrayContaining([expect.stringContaining("1 conflicting region")]));
+
+    expect(() => applier().apply(result.successor!.id)).toThrow(expect.objectContaining({ code: "unresolved_conflict" }));
+    expect(proposals.getChange(result.successor!.id)!.status).toBe("pending");
+    expect(read(path)).toBe(edited);
+
+    expect(applier().reject(result.successor!.id).outcome).toBe("rejected");
+  });
+
+  it("rebases a stale delete onto the current note and keeps it pending", () => {
+    const path = "people/Ada Example.md";
+    const proposed = applier().propose({ ...session, operation: "delete", path });
     const edited = `${read(path)}\nEdited in Obsidian meanwhile.\n`;
     writeFileSync(join(vault, path), edited);
 
     const result = applier().apply(proposed.change.id);
 
-    expect(result).toMatchObject({ outcome: "conflicted", change: { status: "conflicted" } });
-    expect(result.reasons).toEqual([expect.stringContaining("changed since the proposal")]);
+    expect(result.successor).toMatchObject({ status: "pending", operation: "delete", base: { content: edited }, patch: { format: "delete" } });
     expect(read(path)).toBe(edited);
-    expect(mutations.list()).toEqual([
-      expect.objectContaining({ decision: "conflicted", actor: "user", beforeHash: contentHash(edited), afterHash: contentHash(edited) }),
-    ]);
+  });
+
+  it("marks an approved change conflicted, without writing or rebasing, when its note was deleted since", () => {
+    const path = "people/Ada Example.md";
+    const proposed = applier().propose({ ...session, operation: "modify", path, content: newNote("fx-0001", "Replaced") });
+    rmSync(join(vault, path));
+
+    const result = applier().apply(proposed.change.id);
+
+    expect(result).toMatchObject({ outcome: "conflicted", change: { status: "conflicted" } });
+    expect(result.successor).toBeUndefined();
+    expect(result.reasons).toEqual([expect.stringContaining("deleted or moved")]);
+    expect(existsSync(join(vault, path))).toBe(false);
+    expect(mutations.list()).toEqual([expect.objectContaining({ decision: "conflicted", actor: "user", beforeHash: null, afterHash: null })]);
   });
 
   it("rejects proposals that would overwrite a note or introduce a duplicate, missing or unparseable ID", () => {

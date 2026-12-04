@@ -104,6 +104,7 @@ const REJECTION_STATUS: Record<ChangeRejectionCode, number> = {
   not_found: 404,
   path_exists: 409,
   duplicate_id: 409,
+  unresolved_conflict: 409,
 };
 
 function hostnameOf(hostHeader: string | undefined): string | undefined {

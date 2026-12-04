@@ -16,6 +16,7 @@ import { DuplicateNoteIdError, type NoteIndex } from "../note-index/note-index.j
 import { VaultExclusions } from "../vault-tools/vault-reader.js";
 import type { MutationLog } from "./mutation-log.js";
 import { contentHash, type ProposalStore } from "./proposal-store.js";
+import { hasRebaseConflict, threeWayMerge } from "./three-way-merge.js";
 
 /** Write permissions and risk policy for managed changes (D06). */
 export interface WritePolicy {
@@ -111,10 +112,19 @@ export class ChangeApplier {
     return this.commit(change, "agent", "auto-applied");
   }
 
-  /** The user's approval of one pending change. */
+  /**
+   * The user's approval of one pending change. A stale change (its note changed since) is never written: it is
+   * rebased onto the current note and re-issued as a new pending successor that this approval does not cover.
+   */
   apply(changeId: string): ChangeDecisionResponse {
     const change = this.pending(changeId);
     this.checkPermitted(change.operation, change.path);
+    if (change.patch.format === "replace" && hasRebaseConflict(change.patch.content) && !(change.base.hash !== null && hasRebaseConflict(change.base.content))) {
+      throw new ChangeRejectedError(
+        "unresolved_conflict",
+        `change ${changeId} still has conflicting regions from an ambiguous rebase; reject it and ask for a new change`,
+      );
+    }
     return this.commit(change, "user", "approved");
   }
 
@@ -232,6 +242,7 @@ export class ChangeApplier {
     const current = this.readCurrent(change.path);
     const currentHash = current === null ? null : contentHash(current);
     if (currentHash !== beforeHash) {
+      if (change.base.hash !== null && current !== null) return this.rebase(change, current, actor);
       const reason =
         beforeHash === null
           ? `${change.path} was created since the proposal; it is never overwritten`
@@ -256,6 +267,50 @@ export class ChangeApplier {
     const afterHash = change.patch.format === "delete" ? null : contentHash(change.patch.content);
     this.record(applied, actor, decision, beforeHash, afterHash);
     return { change: applied, outcome: "applied", reasons: [] };
+  }
+
+  /**
+   * Re-issues a stale change against the note's `current` content (D06, IMM-57): a deterministic three-way merge
+   * of the change onto what the note has become. The successor is a new, always-pending proposal linked by
+   * `predecessorId`; the stale change becomes `superseded`. Ambiguous regions keep both versions between markers
+   * and make the successor high-risk and unappliable until replaced.
+   */
+  private rebase(change: ChangeProposal, current: string, actor: MutationActor): ChangeDecisionResponse {
+    const { proposals } = this.options;
+    const stale = `${change.path} changed since the proposal was made`;
+    const merge = change.patch.format === "replace" && change.base.hash !== null ? threeWayMerge(change.base.content, current, change.patch.content) : undefined;
+    const after = merge?.content ?? null;
+    const conflicts = merge?.conflicts ?? 0;
+    const currentHash = contentHash(current);
+    if (conflicts === 0) {
+      this.reconcile();
+      const violations = this.violations(change.operation, change.path, current, after);
+      if (violations.length > 0) {
+        return this.settle(change, "conflicted", actor, [stale, ...violations.map((v) => `the rebased change is invalid: ${v.message}`)], currentHash);
+      }
+    }
+    const riskReasons =
+      conflicts > 0
+        ? [`the rebase left ${conflicts} conflicting region${conflicts === 1 ? "" : "s"} for review`]
+        : this.riskReasons(change.operation, change.path, current, after);
+    const id = noteId(parseNote(after ?? current), this.idField);
+    const set = proposals.get(change.changeSetId);
+    const successor = proposals.propose({
+      executionId: change.executionId,
+      ...(set?.conversationId !== undefined && { conversationId: set.conversationId }),
+      operation: change.operation,
+      path: change.path,
+      ...(id !== null && { noteId: id }),
+      base: { content: current },
+      patch: after === null ? { format: "delete" } : { format: "replace", content: after },
+      risk: riskReasons.length > 0 || change.risk === "high" ? "high" : "low",
+      ...(change.summary !== undefined && { summary: change.summary }),
+      predecessorId: change.id,
+    });
+    const reasons = [stale, `rebased onto the current note as new pending change ${successor.id}`, ...riskReasons];
+    const superseded = proposals.setStatus(change.id, "superseded");
+    this.record(superseded, actor, "superseded", currentHash, currentHash, reasons);
+    return { change: superseded, outcome: "superseded", reasons, successor };
   }
 
   private write(change: ChangeProposal, target: string): void {

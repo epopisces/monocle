@@ -125,19 +125,20 @@ describe("Obsidian plugin change review → companion", () => {
     expect(running.proposals.getChange(foreign.id)?.status).toBe("pending");
   });
 
-  it("cannot write past the companion's guard: a stale change conflicts and the note is left as it is", async () => {
+  it("cannot write past the companion's guard: a stale change is re-issued as a new pending change to review", async () => {
     const { client, running } = await start();
-    seed(running);
+    const { modify } = seed(running);
     const session = (await ReviewSession.open(client, "exec-1"))!;
     const edited = `${read(ADA)}\nEdited in Obsidian meanwhile.\n`;
     writeFileSync(join(vault, ADA), edited);
 
     const decision = await session.accept();
 
-    expect(decision).toMatchObject({ ok: true, outcome: "conflicted" });
-    expect(decision.ok && decision.reasons.length).toBeGreaterThan(0);
-    expect(session.current.status).toBe("conflicted");
+    expect(decision).toMatchObject({ ok: true, outcome: "superseded", change: { id: modify.id, status: "superseded" } });
     expect(read(ADA)).toBe(edited);
+    expect(session.changes.map((c) => c.status)).toEqual(["superseded", "pending", "pending", "pending"]);
+    expect(session.current).toMatchObject({ status: "pending", predecessorId: modify.id });
+    expect(session.documents()).toEqual({ before: edited, after: edited.replace("# Ada Example", "# Ada Example (reviewed)") });
   });
 
   it("reports a change decided elsewhere and shows its current status", async () => {

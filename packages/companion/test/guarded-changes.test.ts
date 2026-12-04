@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -155,6 +155,30 @@ describe("guarded managed changes", () => {
 
     expect(running.mutations.list({ executionId }).map((m) => [m.path, m.decision])).toEqual([["inbox/Harbor.md", "auto-applied"]]);
   });
+
+  it("re-issues a stale approved change as a new pending change in the same change set, and refuses an ambiguous one", async () => {
+    freshVault();
+    const path = "people/Ada Example.md";
+    const ada = readFileSync(join(vault, path), "utf8");
+    const agent = proposingAgent([{ operation: "modify", path, content: ada.replace("Synthetic person.", "Agent wording.") }]);
+    running = await startCompanion({ port: 0, adapter: agent, index, vault: { root: vault }, writes: {} });
+    const executionId = await runExecution();
+    const [stale] = running.proposals.changeSetForExecution(executionId)!.changes;
+    const edited = ada.replace("Synthetic person.", "User wording.");
+    writeFileSync(join(vault, path), edited);
+
+    const approved = await post<ChangeDecisionResponse>(changeApplyPath(stale!.id));
+
+    expect(approved).toMatchObject({ status: 200, body: { outcome: "superseded", change: { status: "superseded" } } });
+    const successor = approved.body.successor!;
+    const set = await get<ChangeSet>(changeSetPath(stale!.changeSetId));
+    expect(set.changes.map((c) => [c.id, c.status, c.predecessorId])).toEqual([
+      [stale!.id, "superseded", undefined],
+      [successor.id, "pending", stale!.id],
+    ]);
+    expect(await post(changeApplyPath(successor.id))).toMatchObject({ status: 409, body: { error: { code: "unresolved_conflict" } } });
+    expect(readFileSync(join(vault, path), "utf8")).toBe(edited);
+  }, 30_000);
 
   it("only accepts proposals carrying a live execution's token", async () => {
     freshVault();
