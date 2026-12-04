@@ -23,6 +23,7 @@ import {
   type ExecutionSettingName,
   type ExecutionSettings,
   type ProviderSessionInfo,
+  bearerAuthorization,
 } from "@monocle/contracts";
 import { CompanionConnection, type ConnectionState, type HealthProbe } from "./connection.js";
 import { buildExecutionContext, type ActiveNoteSnapshot } from "./context.js";
@@ -43,6 +44,9 @@ type PanelCommand = (command: CommandDefinition, argument: string, note: ActiveN
  * allows Obsidian's `app://obsidian.md` origin via CORS and rejects every other browser origin.
  */
 const rendererFetch: FetchLike = (input, init) => window.fetch(input, init);
+
+/** Host-local key for the companion credential (D01): never in the vault, plugin data or synced settings. */
+const TOKEN_STORAGE_KEY = "monocle:companion-token";
 
 const VIEW_TYPE = "monocle-panel";
 /** Host-local (per vault, per machine) key; the endpoint must not sync through the vault (D01). */
@@ -86,8 +90,8 @@ function renderSettings(container: HTMLElement, caps: ExecutionCapabilities | un
   }
 }
 
-const requestUrlProbe: HealthProbe = async (url) => {
-  const res = await requestUrl({ url, method: "GET", throw: false });
+const requestUrlProbe: HealthProbe = async (url, headers) => {
+  const res = await requestUrl({ url, method: "GET", throw: false, ...(headers && { headers }) });
   let json: unknown;
   try {
     json = res.json;
@@ -102,6 +106,7 @@ const LABELS: Record<ConnectionState["kind"], string> = {
   connected: "Connected",
   disconnected: "Disconnected",
   incompatible: "Incompatible companion",
+  unauthorized: "Companion token needed",
 };
 
 /** How an execution relates to the provider context of earlier messages; `undefined` when there is nothing to say. */
@@ -122,7 +127,7 @@ export default class MonoclePlugin extends Plugin {
   override async onload(): Promise<void> {
     const status = this.addStatusBarItem();
     this.stateListeners.add((s) => status.setText(`Monocle: ${LABELS[s.kind]}`));
-    const indexMonitor = new IndexHealthMonitor({ request: requestUrlCompanion });
+    const indexMonitor = new IndexHealthMonitor({ request: requestUrlCompanion(() => this.authHeaders()) });
     this.register(() => indexMonitor.stop());
     this.stateListeners.add((s) => void indexMonitor.setConnection(s));
     installIndexHealthUi(this, indexMonitor);
@@ -138,7 +143,7 @@ export default class MonoclePlugin extends Plugin {
     this.registerView(VIEW_TYPE, (leaf) => new MonoclePanelView(leaf, this));
     this.registerView(
       REVIEW_VIEW_TYPE,
-      (leaf) => new MonocleReviewView(leaf, { endpoint: () => this.connection.endpoint, fetch: rendererFetch }),
+      (leaf) => new MonocleReviewView(leaf, { endpoint: () => this.connection.endpoint, fetch: this.fetch }),
     );
     this.addRibbonIcon("glasses", "Open Monocle panel", () => void this.activatePanel());
     this.addCommand({ id: "open-panel", name: "Open panel", callback: () => void this.activatePanel() });
@@ -199,7 +204,7 @@ export default class MonoclePlugin extends Plugin {
   currentExecutionId: string | undefined;
 
   reviewClient(): ChangeReviewClient {
-    return new ChangeReviewClient({ endpoint: this.connection.endpoint, fetch: rendererFetch });
+    return new ChangeReviewClient({ endpoint: this.connection.endpoint, fetch: this.fetch });
   }
 
   /** Opens the document-area review of one execution's changes, reusing an open review tab. */
@@ -270,6 +275,30 @@ export default class MonoclePlugin extends Plugin {
     this.connect(endpoint);
   }
 
+  storedToken(): string | undefined {
+    const saved: unknown = this.app.loadLocalStorage(TOKEN_STORAGE_KEY);
+    return typeof saved === "string" && saved.trim() ? saved.trim() : undefined;
+  }
+
+  /** Stores the token handed over from the companion's data directory and reconnects with it. */
+  setCompanionToken(token: string | undefined): void {
+    const value = token?.trim() || null;
+    this.app.saveLocalStorage(TOKEN_STORAGE_KEY, value);
+    this.connect(this.connection.endpoint);
+  }
+
+  authHeaders(): Record<string, string> {
+    const token = this.storedToken();
+    return token ? { authorization: bearerAuthorization(token) } : {};
+  }
+
+  /** Renderer `fetch` that presents the companion credential on every call. */
+  readonly fetch: FetchLike = (input, init) => {
+    const headers = new Headers(init?.headers);
+    for (const [name, value] of Object.entries(this.authHeaders())) headers.set(name, value);
+    return rendererFetch(input, { ...init, headers });
+  };
+
   storedConversationId(): string | undefined {
     const saved: unknown = this.app.loadLocalStorage(CONVERSATION_STORAGE_KEY);
     return typeof saved === "string" && saved ? saved : undefined;
@@ -312,7 +341,8 @@ export default class MonoclePlugin extends Plugin {
   private connect(endpoint: string): void {
     this.connection?.stop();
     this.unsubscribe?.();
-    this.connection = new CompanionConnection({ endpoint, probe: requestUrlProbe });
+    const token = this.storedToken();
+    this.connection = new CompanionConnection({ endpoint, probe: requestUrlProbe, ...(token && { token }) });
     this.unsubscribe = this.connection.onChange((s) => {
       for (const l of this.stateListeners) l(s);
     });
@@ -419,7 +449,7 @@ class MonoclePanelView extends ItemView {
     const loadSettings = async (instanceId: string) => {
       if (capabilitiesFor === instanceId) return;
       capabilitiesFor = instanceId;
-      const caps = await new ExecutionClient({ endpoint: this.plugin.connection.endpoint, fetch: rendererFetch }).capabilities();
+      const caps = await new ExecutionClient({ endpoint: this.plugin.connection.endpoint, fetch: this.plugin.fetch }).capabilities();
       if (capabilitiesFor === instanceId) renderSettings(settingsRow, caps, this.plugin);
     };
     const sync = () => {
@@ -429,7 +459,7 @@ class MonoclePanelView extends ItemView {
       newConversation.disabled = active !== undefined;
     };
     const conversationsClient = () =>
-      new ConversationClient({ endpoint: this.plugin.connection.endpoint, fetch: rendererFetch });
+      new ConversationClient({ endpoint: this.plugin.connection.endpoint, fetch: this.plugin.fetch });
     const adopt = (id: string | undefined) => {
       conversationId = id;
       this.plugin.setConversationId(id);
@@ -591,8 +621,8 @@ class MonoclePanelView extends ItemView {
       try {
         const runner = new CommandRunner({
           endpoint: this.plugin.connection.endpoint,
-          fetch: rendererFetch,
-          executions: new ExecutionClient({ endpoint: this.plugin.connection.endpoint, fetch: rendererFetch }),
+          fetch: this.plugin.fetch,
+          executions: new ExecutionClient({ endpoint: this.plugin.connection.endpoint, fetch: this.plugin.fetch }),
         });
         const outcome = await runner.run({
           command,
@@ -627,7 +657,7 @@ class MonoclePanelView extends ItemView {
         return showFailure("Monocle · failed", "unknown_command", parsed.message);
       }
       if (parsed.kind === "command") return runCommand(parsed.command, parsed.argument, this.plugin.activeNoteSnapshot());
-      const handle = new ExecutionClient({ endpoint: this.plugin.connection.endpoint, fetch: rendererFetch }).execute(
+      const handle = new ExecutionClient({ endpoint: this.plugin.connection.endpoint, fetch: this.plugin.fetch }).execute(
         parsed.prompt,
         this.plugin.executionSettings(),
         { ...(conversationId !== undefined && { conversationId }), context: contextFor(this.plugin.activeNoteSnapshot()) },
@@ -654,12 +684,13 @@ class MonoclePanelView extends ItemView {
       dot.dataset.state = s.kind;
       label.setText(LABELS[s.kind]);
       detail.setText(
-        s.kind === "connected" || s.kind === "incompatible"
+        s.kind === "connected" || s.kind === "incompatible" || s.kind === "unauthorized"
           ? `${s.endpoint} · contract ${s.health.contractVersion} · started ${s.health.startedAt}`
           : s.endpoint,
       );
-      error.setText(s.kind === "disconnected" || s.kind === "incompatible" ? s.error : "");
-      error.toggle(s.kind === "disconnected" || s.kind === "incompatible");
+      const problem = s.kind === "disconnected" || s.kind === "incompatible" || s.kind === "unauthorized";
+      error.setText(problem ? s.error : "");
+      error.toggle(problem);
     });
   }
 
@@ -694,5 +725,17 @@ class MonocleSettingTab extends PluginSettingTab {
             if (parsed.ok && parsed.endpoint !== this.plugin.connection.endpoint) this.plugin.setEndpoint(parsed.endpoint);
           }),
       );
+    new Setting(containerEl)
+      .setName("Companion token")
+      .setDesc(
+        "Credential from the companion's data directory (the companion-token file it reports on start). Stored locally on this machine; not synced with the vault.",
+      )
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("paste companion-token")
+          .setValue(this.plugin.storedToken() ?? "")
+          .onChange((value) => this.plugin.setCompanionToken(value));
+      });
   }
 }

@@ -4,6 +4,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import {
   ALLOWED_CLIENT_ORIGINS,
+  AUTH_CHECK_PATH,
+  AUTHORIZATION_HEADER,
   CAPABILITIES_PATH,
   CHANGE_SETS_PATH,
   CHANGES_PATH,
@@ -51,6 +53,7 @@ import {
 } from "@monocle/core";
 import { handleIndexRoute, INDEX_ROUTE_PREFIX } from "./index-routes.js";
 import { readJsonBody, sendJson, SMALL_BODY_BYTES, type BodyError } from "./http.js";
+import { hasBearer, loadOrCreateToken } from "./auth.js";
 import { handleCommandRoute, planAgenticCommand, type CompanionNotesOptions } from "./command-routes.js";
 import { CopilotCliAdapter, ExecutionManager, type ExecutionToolset, type ProviderAdapter } from "@monocle/cravat";
 import { ContextError, prepareExecution, type CompanionVaultOptions, type PreparedExecution } from "./context.js";
@@ -78,6 +81,11 @@ export interface CompanionOptions {
    * `monocle_changes` tools and `/v1/changes` decisions are accepted. Omitted: the agent can only read.
    */
   readonly writes?: WritePolicy;
+  /**
+   * Bearer credential every route except health requires (D01). Default: the token in `<dataDir>/companion-token`,
+   * created on first start; without `dataDir`, a fresh in-memory token.
+   */
+  readonly authToken?: string;
   /** Launch command for the change MCP server; defaults to the built `@monocle/core` entry. For tests. */
   readonly changeToolServer?: { readonly command: string; readonly args: readonly string[] };
 }
@@ -86,6 +94,10 @@ export interface RunningCompanion {
   /** Base URL clients should use, e.g. `http://127.0.0.1:48765`. */
   readonly url: string;
   readonly health: HealthResponse;
+  /** Bearer credential clients must send (`Authorization: Bearer <token>`). */
+  readonly authToken: string;
+  /** Where the credential is kept, when it is persisted under `dataDir`. */
+  readonly authTokenFile?: string;
   /** Session-scoped change proposals (IMM-53), persisted under `dataDir`. In-process API for guarded mutation. */
   readonly proposals: ProposalStore;
   /** Managed mutation records (IMM-54), persisted as `mutations.jsonl` under `dataDir`. */
@@ -188,6 +200,8 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     throw new Error(`Vault folder not found: ${options.vault.root}`);
   }
   if (options.writes && !options.index) throw new Error("Managed writes need the vault index");
+  const credential = options.authToken !== undefined ? { token: options.authToken } : loadOrCreateToken(options.dataDir);
+  const authToken = credential.token;
 
   const health: HealthResponse = {
     service: COMPANION_SERVICE_ID,
@@ -421,7 +435,7 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     if (req.method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-methods": "GET, POST",
-        "access-control-allow-headers": "content-type",
+        "access-control-allow-headers": `content-type, ${AUTHORIZATION_HEADER}`,
         "access-control-max-age": "600",
         ...(req.headers["access-control-request-private-network"] === "true" && {
           "access-control-allow-private-network": "true",
@@ -433,6 +447,16 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname;
     if (req.method === "GET" && path === HEALTH_PATH) return sendJson(res, 200, health);
+    // The agent's proposals carry their execution token instead: the agent must never hold the user's credential.
+    const agentProposal = req.method === "POST" && path === CHANGES_PATH;
+    if (!agentProposal && !hasBearer(req.headers[AUTHORIZATION_HEADER], authToken)) {
+      req.resume();
+      return sendJson(res, 401, { error: { code: "unauthorized", message: "missing or wrong companion token" } });
+    }
+    if (req.method === "GET" && path === AUTH_CHECK_PATH) {
+      res.writeHead(204, { "cache-control": "no-store" });
+      return res.end();
+    }
     if (path.startsWith(INDEX_ROUTE_PREFIX)) return void handleIndexRoute(options.index, req, res, path, sendJson);
     if (path === COMMANDS_PATH) {
       handleCommandRoute(options.index, options.notes, req, res, sendJson).catch((err: unknown) => {
@@ -523,6 +547,8 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
   return {
     url: baseUrl,
     health,
+    authToken,
+    ...(credential.file !== undefined && { authTokenFile: credential.file }),
     proposals,
     mutations,
     close: () =>

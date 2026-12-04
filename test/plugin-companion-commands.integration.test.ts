@@ -1,3 +1,4 @@
+import { authorizedFetch } from "../packages/companion/test/support/auth.js";
 import { cpSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,7 +41,7 @@ async function runner(): Promise<CommandRunner> {
   companion = await startCompanion({ port: 0, adapter: capture, index, vault: { root: vault } });
   const fetch = (input: string, init: RequestInit) => {
     requests.push(new URL(input).pathname);
-    return globalThis.fetch(input, init);
+    return authorizedFetch(() => companion)(input, init);
   };
   return new CommandRunner({ endpoint: companion.url, fetch, executions: new ExecutionClient({ endpoint: companion.url, fetch }) });
 }

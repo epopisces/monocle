@@ -8,6 +8,18 @@ export const COMPANION_SERVICE_ID = "monocle-companion";
 
 export const HEALTH_PATH = "/v1/health";
 
+/**
+ * Every route except {@link HEALTH_PATH} needs the companion's per-host credential as `Authorization: Bearer <token>`
+ * (D01). The companion keeps it in {@link COMPANION_TOKEN_FILE} in its machine-local data directory, never in a vault;
+ * the plugin stores it host-locally. The agent's change proposals use their execution token instead.
+ */
+export const AUTHORIZATION_HEADER = "authorization";
+export const COMPANION_TOKEN_FILE = "companion-token";
+/** `GET` answers 204 when the request carries the right credential and 401 otherwise. */
+export const AUTH_CHECK_PATH = "/v1/auth";
+
+export const bearerAuthorization = (token: string): string => `Bearer ${token}`;
+
 export const DEFAULT_COMPANION_HOST = "127.0.0.1";
 export const DEFAULT_COMPANION_PORT = 48765;
 export const DEFAULT_COMPANION_ENDPOINT = `http://${DEFAULT_COMPANION_HOST}:${DEFAULT_COMPANION_PORT}`;

@@ -1,3 +1,4 @@
+import { authorizedFetch } from "../packages/companion/test/support/auth.js";
 /**
  * IMM-62 — MVP acceptance (D07.7) on the representative fixture vault, through the same companion routes and plugin
  * clients Obsidian uses. The agent is a stand-in that calls Monocle's real MCP tools; the live Copilot path is covered
@@ -32,7 +33,10 @@ import {
 import { McpTestClient } from "../packages/monocle-core/test/support/mcp-client.js";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
-const fetchLike = globalThis.fetch.bind(globalThis);
+/** Every host's plugin holds its own companion's credential; route each call to the token of the companion it targets. */
+const companionsByOrigin = new Map<string, RunningCompanion>();
+const fetchLike = authorizedFetch((url) => companionsByOrigin.get(url.origin));
+const fetch = fetchLike;
 
 beforeAll(() => {
   // The agent's tools run as the built Monocle MCP servers and the second host runs the built CLI, as in production.
@@ -54,6 +58,7 @@ interface Host {
   dataDir: string;
   index?: IndexService;
   companion?: RunningCompanion;
+  companionToken?: string;
 }
 
 function newHost(vaultSource: string): Host {
@@ -80,6 +85,8 @@ async function start(host: Host, agent: ProviderAdapter, writes: boolean): Promi
     ...(writes && { writes: { exclude: ["templates"], sensitive: ["people"] } }),
     dataDir: host.dataDir,
   });
+  companionsByOrigin.set(new URL(host.companion.url).origin, host.companion);
+  host.companionToken = host.companion.authToken;
   cleanups.push(() => stop(host));
   return host.companion;
 }
@@ -283,8 +290,12 @@ describe("MVP acceptance on the fixture vault (D07.7)", () => {
     writeFileSync(hostConfig, JSON.stringify({ vault: hostB.vault, stateDir: hostB.stateDir, writes: { enabled: true } }));
 
     const b = await launchCli(["--config", hostConfig], hostB.dataDir);
-    hostB.companion = { url: b.url } as RunningCompanion;
     expect(b.listening).toMatchObject({ hostConfig, portableSettings: join(hostB.vault, PORTABLE_SETTINGS_PATH) });
+    // Host B's plugin is handed B's own credential from B's data dir; A's never travelled with the vault.
+    const tokenB = readFileSync((b.listening as { tokenFile: string }).tokenFile, "utf8").trim();
+    expect(tokenB).not.toBe(hostA.companionToken);
+    hostB.companion = { url: b.url, authToken: tokenB } as RunningCompanion;
+    companionsByOrigin.set(new URL(b.url).origin, hostB.companion);
 
     // Fresh derived index built from Markdown on B matches A; nothing from A's machine-local state is present.
     expect(await getJson<IndexHealth>(hostB, INDEX_HEALTH_PATH)).toMatchObject({ level: "healthy", lexical: { notes: notesOnA } });

@@ -1,3 +1,4 @@
+import { authorizedFetch } from "./support/auth.js";
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -24,6 +25,7 @@ let work: string;
 let vault: string;
 let index: IndexService;
 let running: RunningCompanion | undefined;
+const fetch = authorizedFetch(() => running);
 
 beforeAll(() => {
   // The agent's change tool runs as the built Monocle change MCP server.

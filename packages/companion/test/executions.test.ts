@@ -1,3 +1,4 @@
+import { authorizedFetch } from "./support/auth.js";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   CAPABILITIES_PATH,
@@ -11,6 +12,7 @@ import { startCompanion, type RunningCompanion } from "@monocle/companion";
 import type { ProviderAdapter } from "@monocle/cravat";
 
 let running: RunningCompanion | undefined;
+const fetch = authorizedFetch(() => running);
 afterEach(async () => {
   await running?.close();
   running = undefined;

@@ -1,4 +1,6 @@
 import {
+  AUTH_CHECK_PATH,
+  bearerAuthorization,
   CONTRACT_VERSION,
   HEALTH_PATH,
   isContractCompatible,
@@ -10,17 +12,21 @@ import {
  * Performs `GET url` and returns the status and parsed JSON body. Inside Obsidian this is backed by
  * `requestUrl` (which bypasses renderer CORS); tests use `fetch`.
  */
-export type HealthProbe = (url: string) => Promise<{ status: number; json: unknown }>;
+export type HealthProbe = (url: string, headers?: Record<string, string>) => Promise<{ status: number; json: unknown }>;
 
 export type ConnectionState =
   | { readonly kind: "connecting"; readonly endpoint: string }
   | { readonly kind: "connected"; readonly endpoint: string; readonly health: HealthResponse }
   | { readonly kind: "disconnected"; readonly endpoint: string; readonly error: string }
-  | { readonly kind: "incompatible"; readonly endpoint: string; readonly health: HealthResponse; readonly error: string };
+  | { readonly kind: "incompatible"; readonly endpoint: string; readonly health: HealthResponse; readonly error: string }
+  /** A healthy, compatible companion that rejects the plugin's credential (missing or wrong token). */
+  | { readonly kind: "unauthorized"; readonly endpoint: string; readonly health: HealthResponse; readonly error: string };
 
 export interface CompanionConnectionOptions {
   readonly endpoint: string;
   readonly probe: HealthProbe;
+  /** The companion credential (D01) the plugin holds for this host; checked after each healthy probe. */
+  readonly token?: string;
   /** Health-check polling interval while started. */
   readonly intervalMs?: number;
   /** Per-check timeout; a hung companion is reported as disconnected. */
@@ -34,6 +40,7 @@ export interface CompanionConnectionOptions {
 export class CompanionConnection {
   readonly endpoint: string;
   private readonly probe: HealthProbe;
+  private readonly token: string | undefined;
   private readonly intervalMs: number;
   private readonly timeoutMs: number;
   private readonly listeners = new Set<(state: ConnectionState) => void>();
@@ -44,6 +51,7 @@ export class CompanionConnection {
   constructor(options: CompanionConnectionOptions) {
     this.endpoint = options.endpoint;
     this.probe = options.probe;
+    this.token = options.token || undefined;
     this.intervalMs = options.intervalMs ?? 5_000;
     this.timeoutMs = options.timeoutMs ?? 3_000;
     this.current = { kind: "connecting", endpoint: this.endpoint };
@@ -88,13 +96,11 @@ export class CompanionConnection {
   private async evaluate(): Promise<ConnectionState> {
     const endpoint = this.endpoint;
     let timeout: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timeout = setTimeout(() => reject(new Error(`health check timed out after ${this.timeoutMs} ms`)), this.timeoutMs);
+    });
     try {
-      const res = await Promise.race([
-        this.probe(new URL(HEALTH_PATH, endpoint).href),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(() => reject(new Error(`health check timed out after ${this.timeoutMs} ms`)), this.timeoutMs);
-        }),
-      ]);
+      const res = await Promise.race([this.probe(new URL(HEALTH_PATH, endpoint).href), deadline]);
       if (res.status !== 200) return { kind: "disconnected", endpoint, error: `health check returned HTTP ${res.status}` };
       if (!isHealthResponse(res.json)) {
         return { kind: "disconnected", endpoint, error: `service at ${endpoint} is not a Monocle companion` };
@@ -108,6 +114,17 @@ export class CompanionConnection {
           error: `companion contract ${health.contractVersion} is incompatible with plugin contract ${CONTRACT_VERSION}`,
         };
       }
+      if (this.token === undefined) {
+        return { kind: "unauthorized", endpoint, health, error: "Enter the companion token in Monocle settings" };
+      }
+      const auth = await Promise.race([
+        this.probe(new URL(AUTH_CHECK_PATH, endpoint).href, { authorization: bearerAuthorization(this.token) }),
+        deadline,
+      ]);
+      if (auth.status === 401) {
+        return { kind: "unauthorized", endpoint, health, error: "The companion rejected the stored token; enter the current one" };
+      }
+      if (auth.status !== 204) return { kind: "disconnected", endpoint, error: `credential check returned HTTP ${auth.status}` };
       return { kind: "connected", endpoint, health };
     } catch (err) {
       return { kind: "disconnected", endpoint, error: err instanceof Error ? err.message : String(err) };

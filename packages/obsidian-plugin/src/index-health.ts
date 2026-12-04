@@ -103,7 +103,7 @@ export class IndexHealthMonitor {
       const reason =
         state.kind === "disconnected"
           ? `Companion disconnected: ${state.error}`
-          : state.kind === "incompatible"
+          : state.kind === "incompatible" || state.kind === "unauthorized"
             ? state.error
             : "Connecting to companion…";
       this.set(unavailable(reason));

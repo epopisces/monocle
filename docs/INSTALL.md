@@ -28,10 +28,18 @@ starts or stops it.
 node packages/companion/dist/cli.js --config "<host config file>"
 ```
 
-The companion prints one JSON `listening` line. It includes the URL, plus `hostConfig` and `portableSettings` when
-those files were used. Configuration errors exit with code 2 and print a message on stderr. If the companion is not on
-`http://127.0.0.1:48765`, set **Settings → Monocle → Companion endpoint**. That setting is stored in this machine's local
-storage, not in the vault.
+The companion prints one JSON `listening` line. It includes the URL and `tokenFile`, plus `hostConfig` and
+`portableSettings` when those files were used. Configuration errors exit with code 2 and print a message on stderr. If
+the companion is not on `http://127.0.0.1:48765`, set **Settings → Monocle → Companion endpoint**. That setting is
+stored in this machine's local storage, not in the vault.
+
+**Companion token.** Every companion route except `GET /v1/health` requires the companion's per-host bearer token.
+The companion creates it on first start as `companion-token` in its data directory (owner-only permissions on
+macOS/Linux) and keeps it across restarts; the path is the `tokenFile` of the `listening` line. Paste the file's
+contents into **Settings → Monocle → Companion token** once per host. Until then the panel shows *Companion token
+needed*. The token is stored in this machine's local storage, never in the vault or synced settings. To rotate it,
+stop the companion, delete the file, restart, and paste the new token. The agent never receives this token: its change
+proposals use a per-execution token instead.
 
 ## Configuration: host-local vs portable
 
@@ -71,7 +79,7 @@ The following settings are host-only. Writes are opt-in per host.
 | Setting | Notes |
 |---|---|
 | `host` / `port` | Loopback addresses only |
-| `dataDir` | Conversations, proposals and `mutations.jsonl` |
+| `dataDir` | Conversations, proposals, `mutations.jsonl` and `companion-token` |
 | `vault` | Path to the vault |
 | `stateDir` | Derived SQLite and semantic indexes |
 | `semantic` | Includes any `apiKey` |
@@ -145,8 +153,8 @@ MONOCLE_SMOKE_LIVE=1 npm run smoke:obsidian   # same, with the real Copilot CLI 
 ## Known limitations (MVP)
 
 - **Model catalog:** discovered by parsing `copilot --help`, so a CLI release can break it.
-- **No user-presence proof:** apply, reject and approve-pending have no proof of user presence. Any local loopback
-  client with an allowed origin can call them.
+- **No user-presence proof:** apply, reject and approve-pending need the companion token but no proof of user
+  presence. Any local process that can read the token file (i.e. runs as your OS user) can call them.
 - **Conversations, proposals and the mutation log are machine-local.**
   - `mutations.jsonl` is a local log, not an audit trail.
   - Pending reviews do not follow you to another host.

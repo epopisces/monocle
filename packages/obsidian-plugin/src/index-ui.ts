@@ -2,10 +2,12 @@ import { Modal, Notice, requestUrl, setIcon, type App, type Plugin } from "obsid
 import type { IndexHealth, IndexHealthLevel } from "@monocle/contracts";
 import type { CompanionRequest, IndexHealthMonitor, IndexView } from "./index-health.js";
 
-export const requestUrlCompanion: CompanionRequest = async ({ url, method, body }) => {
+/** `requestUrl`-backed {@link CompanionRequest} that presents the plugin's current companion credential. */
+export const requestUrlCompanion = (headers: () => Record<string, string>): CompanionRequest => async ({ url, method, body }) => {
   const res = await requestUrl({
     url,
     method,
+    headers: headers(),
     throw: false,
     ...(body !== undefined && { body: JSON.stringify(body), contentType: "application/json" }),
   });

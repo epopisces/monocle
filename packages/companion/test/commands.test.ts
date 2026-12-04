@@ -1,3 +1,4 @@
+import { authorizedFetch } from "./support/auth.js";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ import type { ProviderAdapter } from "@monocle/cravat";
 let work: string | undefined;
 let index: IndexService | undefined;
 let running: RunningCompanion | undefined;
+const fetch = authorizedFetch(() => running);
 let providerRuns = 0;
 
 const neverRun: ProviderAdapter = {

@@ -1,11 +1,17 @@
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AUTH_CHECK_PATH,
+  CHANGE_SETS_PATH,
   COMMANDS_PATH,
+  COMPANION_TOKEN_FILE,
+  CONVERSATIONS_PATH,
+  changeApplyPath,
+  changeRejectPath,
   CONTRACT_VERSION,
   executionApprovePendingPath,
   HEALTH_PATH,
@@ -30,12 +36,23 @@ afterEach(async () => {
   work = undefined;
 });
 
+/** The running companion's bearer credential header. */
+const auth = (): Record<string, string> => ({ authorization: `Bearer ${running!.authToken}` });
+
 function get(url: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
-  return send("GET", url, undefined, headers);
+  return send("GET", url, undefined, { ...auth(), ...headers });
 }
 
 function post(url: string, body?: unknown, headers: Record<string, string> = { "content-type": "application/json" }) {
-  return send("POST", url, body === undefined ? "" : JSON.stringify(body), headers);
+  return send("POST", url, body === undefined ? "" : JSON.stringify(body), { ...auth(), ...headers });
+}
+
+async function indexFor(): Promise<IndexService> {
+  work = mkdtempSync(join(tmpdir(), "monocle-companion-index-"));
+  const vault = join(work, "vault");
+  cpSync(fileURLToPath(new URL("../../../fixtures/vault/", import.meta.url)), vault, { recursive: true });
+  index = openIndexService({ vaultRoot: vault, stateDir: join(work, "state"), excludeFolders: ["templates"], watch: false });
+  return index;
 }
 
 function send(
@@ -59,7 +76,7 @@ function send(
 describe("companion loopback endpoint", () => {
   it("reports health with its service identity and contract version", async () => {
     running = await startCompanion({ port: 0 });
-    const res = await get(new URL(HEALTH_PATH, running.url).href);
+    const res = await send("GET", new URL(HEALTH_PATH, running.url).href, undefined, {});
     expect(res.status).toBe(200);
     expect(JSON.parse(res.body)).toMatchObject({
       service: COMPANION_SERVICE_ID,
@@ -85,7 +102,55 @@ describe("companion loopback endpoint", () => {
 
   it("returns 404 for unknown routes", async () => {
     running = await startCompanion({ port: 0 });
-    expect((await get(new URL("/nope", running.url).href)).status).toBe(404);
+    expect((await get(new URL("/nope", running.url).href, auth())).status).toBe(404);
+  });
+});
+
+describe("companion credential", () => {
+  it("refuses reads and decisions without the right bearer token, but serves health", async () => {
+    running = await startCompanion({ port: 0, index: await indexFor(), writes: {} });
+    const at = (p: string) => new URL(p, running!.url).href;
+    const json = { "content-type": "application/json" };
+    const change = running.proposals.propose({
+      executionId: "exec-1",
+      operation: "create",
+      path: "inbox/Harbor.md",
+      base: { content: null },
+      patch: { format: "replace", content: "# Harbor\n" },
+      risk: "high",
+    });
+    const guarded: [string, string][] = [
+      ["POST", changeApplyPath(change.id)],
+      ["POST", executionApprovePendingPath("exec-1")],
+      ["GET", CONVERSATIONS_PATH],
+      ["GET", `${CONVERSATIONS_PATH}/some-id`],
+      ["GET", CHANGE_SETS_PATH],
+      ["GET", AUTH_CHECK_PATH],
+    ];
+    for (const [method, path] of guarded) {
+      const body = method === "POST" ? "{}" : undefined;
+      expect([path, (await send(method, at(path), body, json)).status]).toEqual([path, 401]);
+      expect([path, (await send(method, at(path), body, { ...json, authorization: "Bearer wrong" })).status]).toEqual([path, 401]);
+    }
+    expect((await send("GET", at(HEALTH_PATH), undefined, {})).status).toBe(200);
+    expect(running.proposals.getChange(change.id)?.status).toBe("pending");
+    expect((await get(at(AUTH_CHECK_PATH), auth())).status).toBe(204);
+    expect((await send("POST", at(changeRejectPath(change.id)), "{}", { ...json, ...auth() })).status).toBe(200);
+  });
+
+  it("keeps one token per data directory, readable only by its owner, across restarts", async () => {
+    work = mkdtempSync(join(tmpdir(), "monocle-companion-token-"));
+    const dataDir = join(work, "data");
+    running = await startCompanion({ port: 0, dataDir });
+    const token = running.authToken;
+    const file = join(dataDir, COMPANION_TOKEN_FILE);
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(readFileSync(file, "utf8").trim()).toBe(token);
+    if (process.platform !== "win32") expect(statSync(file).mode & 0o077).toBe(0);
+    await running.close();
+
+    running = await startCompanion({ port: 0, dataDir });
+    expect(running.authToken).toBe(token);
   });
 });
 
@@ -143,7 +208,7 @@ describe("companion index maintenance routes", () => {
     const base = running.url;
     const at = (p: string) => new URL(p, base).href;
     const huge = JSON.stringify({ argument: "x".repeat(200_000) });
-    const json = { "content-type": "application/json" };
+    const json = { "content-type": "application/json", ...auth() };
     const routes = [at(COMMANDS_PATH), at(INDEX_RECONCILE_PATH), at(executionApprovePendingPath("exec-1"))];
     for (const route of routes) {
       expect([route, (await send("POST", route, huge, json)).status]).toEqual([route, 413]);

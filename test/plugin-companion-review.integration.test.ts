@@ -1,3 +1,4 @@
+import { authorizedFetch } from "../packages/companion/test/support/auth.js";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,7 +29,7 @@ async function start(writes = true): Promise<{ client: ChangeReviewClient; runni
   cpSync(fileURLToPath(new URL("../fixtures/vault/", import.meta.url)), vault, { recursive: true });
   index = openIndexService({ vaultRoot: vault, stateDir: join(work, "state"), excludeFolders: ["templates"], watch: false });
   companion = await startCompanion({ port: 0, index, vault: { root: vault }, ...(writes && { writes: {} }) });
-  return { client: new ChangeReviewClient({ endpoint: companion.url, fetch: (u, i) => globalThis.fetch(u, i) }), running: companion };
+  return { client: new ChangeReviewClient({ endpoint: companion.url, fetch: authorizedFetch(() => companion) }), running: companion };
 }
 
 const note = (id: string, title: string, body = "") => `---\nid: ${id}\ntype: note\n---\n# ${title}\n${body}`;

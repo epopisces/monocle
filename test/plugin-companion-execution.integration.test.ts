@@ -1,3 +1,4 @@
+import { authorizedFetch } from "../packages/companion/test/support/auth.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,7 +41,7 @@ function hanging(): ProviderAdapter & { aborted: Promise<void> } {
   };
 }
 
-const client = () => new ExecutionClient({ endpoint: companion!.url, fetch: globalThis.fetch.bind(globalThis) });
+const client = () => new ExecutionClient({ endpoint: companion!.url, fetch: authorizedFetch(() => companion) });
 
 describe("Obsidian plugin → companion → Cravat execution", () => {
   it("streams a prompt round-trip with the execution ID", async () => {
@@ -121,12 +122,12 @@ describe("Obsidian plugin → companion → Cravat execution", () => {
   });
 
   it("reports no capabilities when the companion cannot be reached", async () => {
-    const offline = new ExecutionClient({ endpoint: "http://127.0.0.1:1", fetch: globalThis.fetch.bind(globalThis) });
+    const offline = new ExecutionClient({ endpoint: "http://127.0.0.1:1", fetch: authorizedFetch(() => companion) });
     expect(await offline.capabilities()).toBeUndefined();
   });
 
   it("reports a lost connection when the companion is not running", async () => {
-    const offline = new ExecutionClient({ endpoint: "http://127.0.0.1:1", fetch: globalThis.fetch.bind(globalThis) });
+    const offline = new ExecutionClient({ endpoint: "http://127.0.0.1:1", fetch: authorizedFetch(() => companion) });
     const events = await collect(offline.execute("x").events);
     expect(events).toEqual([expect.objectContaining({ type: "failed", error: expect.objectContaining({ code: "connection_lost" }) })]);
   });

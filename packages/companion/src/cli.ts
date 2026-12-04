@@ -118,6 +118,8 @@ try {
       url: companion.url,
       instanceId: companion.health.instanceId,
       dataDir,
+      // Where the plugin's credential lives (never the credential itself: stdout may be logged).
+      ...(companion.authTokenFile && { tokenFile: companion.authTokenFile }),
       ...(settings.sources.hostConfig && { hostConfig: settings.sources.hostConfig }),
       ...(settings.sources.portable && { portableSettings: settings.sources.portable }),
     }),

@@ -10,7 +10,11 @@ import { IndexHealthMonitor, type CompanionRequest, type ConnectionState, type I
 const fetchRequest: CompanionRequest = async ({ url, method, body }) => {
   const res = await fetch(url, {
     method,
-    ...(body !== undefined && { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
+    headers: {
+      ...(companion && { authorization: `Bearer ${companion.authToken}` }),
+      ...(body !== undefined && { "content-type": "application/json" }),
+    },
+    ...(body !== undefined && { body: JSON.stringify(body) }),
   });
   return { status: res.status, json: await res.json().catch(() => undefined) };
 };
@@ -63,6 +67,13 @@ describe("index health monitor", () => {
 
     await m.setConnection({ kind: "disconnected", endpoint: companion!.url, error: "connection refused" });
     expect(m.view).toMatchObject({ level: "unavailable", detail: "Companion disconnected: connection refused" });
+  });
+
+  it("explains that the companion is waiting for its token", async () => {
+    const m = monitor();
+    const connected = await start();
+    await m.setConnection({ kind: "unauthorized", endpoint: connected.endpoint, health: companion!.health, error: "Enter the companion token" });
+    expect(m.view).toMatchObject({ level: "unavailable", detail: "Enter the companion token" });
   });
 
   it("explains that the companion has no vault configured", async () => {

@@ -1,11 +1,11 @@
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { HEALTH_PATH, INDEX_HEALTH_PATH, isHealthResponse, type HealthResponse } from "@monocle/contracts";
+import { bearerAuthorization, HEALTH_PATH, INDEX_HEALTH_PATH, isHealthResponse, type HealthResponse } from "@monocle/contracts";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
 const cli = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -26,7 +26,9 @@ afterEach(() => {
   for (const c of children.splice(0)) c.kill();
 });
 
-function launch(port: number, args: string[] = []): Promise<{ child: ChildProcess; url: string }> {
+type Launched = { child: ChildProcess; url: string; tokenFile: string; line: string };
+
+function launch(port: number, args: string[] = []): Promise<Launched> {
   const child = spawn(process.execPath, [cli, "--port", String(port), ...args], {
     stdio: ["ignore", "pipe", "inherit"],
     env: { ...process.env, MONOCLE_DATA_DIR: dataDir },
@@ -35,8 +37,8 @@ function launch(port: number, args: string[] = []): Promise<{ child: ChildProces
   return new Promise((resolve, reject) => {
     child.once("exit", (code) => reject(new Error(`companion exited early with ${code}`)));
     createInterface({ input: child.stdout! }).on("line", (line) => {
-      const msg = JSON.parse(line) as { event?: string; url?: string };
-      if (msg.event === "listening" && msg.url) resolve({ child, url: msg.url });
+      const msg = JSON.parse(line) as { event?: string; url?: string; tokenFile?: string };
+      if (msg.event === "listening" && msg.url) resolve({ child, url: msg.url, tokenFile: msg.tokenFile ?? "", line });
     });
   });
 }
@@ -50,6 +52,12 @@ async function health(url: string): Promise<HealthResponse | undefined> {
   }
 }
 
+/** Reads an authenticated route the way the plugin does, with the token handed over from the companion's data dir. */
+async function getAuthed(launched: Launched, path: string): Promise<unknown> {
+  const token = readFileSync(launched.tokenFile, "utf8").trim();
+  return (await fetch(new URL(path, launched.url), { headers: { authorization: bearerAuthorization(token) } })).json();
+}
+
 function exited(child: ChildProcess): Promise<void> {
   return new Promise((resolve) => (child.exitCode !== null ? resolve() : child.once("exit", () => resolve())));
 }
@@ -59,6 +67,8 @@ describe("companion process (restart smoke test)", () => {
     const first = await launch(0);
     const before = await health(first.url);
     expect(before?.status).toBe("ok");
+    expect(first.tokenFile).toBe(join(dataDir, "companion-token"));
+    expect(first.line).not.toContain(readFileSync(first.tokenFile, "utf8").trim());
 
     first.child.kill();
     await exited(first.child);
@@ -85,8 +95,9 @@ describe("companion process with a vault", () => {
       mkdirSync(dirname(config), { recursive: true });
       writeFileSync(config, JSON.stringify({ vault, stateDir: join(work, "state") }));
 
-      const { child, url } = await launch(0, ["--config", config]);
-      const body = (await (await fetch(new URL(INDEX_HEALTH_PATH, url))).json()) as { level: string; lexical: { notes: number } };
+      const launched = await launch(0, ["--config", config]);
+      const { child } = launched;
+      const body = (await getAuthed(launched, INDEX_HEALTH_PATH)) as { level: string; lexical: { notes: number } };
       expect(body).toMatchObject({ level: "healthy", lexical: { notes: 7 } });
       child.kill();
       await exited(child);
@@ -118,8 +129,9 @@ describe("companion process with a vault", () => {
     try {
       const vault = join(work, "vault");
       cpSync(join(repoRoot, "fixtures", "vault"), vault, { recursive: true });
-      const { child, url } = await launch(0, ["--vault", vault, "--state-dir", join(work, "state"), "--exclude", "templates"]);
-      const body = (await (await fetch(new URL(INDEX_HEALTH_PATH, url))).json()) as { level: string; lexical: { notes: number } };
+      const launched = await launch(0, ["--vault", vault, "--state-dir", join(work, "state"), "--exclude", "templates"]);
+      const { child } = launched;
+      const body = (await getAuthed(launched, INDEX_HEALTH_PATH)) as { level: string; lexical: { notes: number } };
       expect(body).toMatchObject({ level: "healthy", lexical: { notes: 7 } });
       child.kill();
       await exited(child);

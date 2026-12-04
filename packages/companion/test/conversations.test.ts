@@ -1,3 +1,4 @@
+import { authorizedFetch } from "./support/auth.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,7 @@ import { startCompanion, type CompanionOptions, type RunningCompanion } from "@m
 import type { ProviderAdapter } from "@monocle/cravat";
 
 let running: RunningCompanion | undefined;
+const fetch = authorizedFetch(() => running);
 let dataDir: string;
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), "monocle-conv-test-"));

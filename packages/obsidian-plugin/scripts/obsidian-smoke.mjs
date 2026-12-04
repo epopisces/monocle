@@ -35,7 +35,7 @@ const fakeLauncher = `
   const { openIndexService } = await import(${JSON.stringify(new URL("packages/monocle-core/dist/index.js", `file:///${repo.replace(/\\/g, "/")}/`).href)});
   const index = openIndexService({ vaultRoot: ${JSON.stringify(vault)}, stateDir: ${JSON.stringify(join(work, "state"))}, excludeFolders: ["templates"] });
   const c = await startCompanion({ adapter, index, dataDir: process.env.MONOCLE_DATA_DIR, vault: { root: ${JSON.stringify(vault)}, exclude: ["templates"] }, notes: { template: "Fixture Template", fields: { type: "capture" } }, writes: { autoApply: false } });
-  console.log(JSON.stringify({ event: "listening", url: c.url, instanceId: c.health.instanceId }));
+  console.log(JSON.stringify({ event: "listening", url: c.url, instanceId: c.health.instanceId, tokenFile: c.authTokenFile }));
 `;
 
 function startCompanion() {
@@ -49,10 +49,13 @@ function startCompanion() {
     child.once("exit", (c) => reject(new Error(`companion exited ${c}`)));
     createInterface({ input: child.stdout }).on("line", (l) => {
       const m = JSON.parse(l);
-      if (m.event === "listening") resolve({ child, url: m.url, instanceId: m.instanceId });
+      if (m.event === "listening") resolve({ child, url: m.url, instanceId: m.instanceId, token: readFileSync(m.tokenFile, "utf8").trim() });
     });
   });
 }
+
+/** The companion credential (D01) the user hands from the companion's data dir to the plugin. */
+const authed = () => ({ headers: { authorization: `Bearer ${companion.token}` } });
 
 async function cdp() {
   for (let i = 0; i < 60; i++) {
@@ -116,6 +119,11 @@ try {
   check("plugin loads", await until(evaluate, "!!app.plugins.plugins.monocle", true));
   await evaluate("app.commands.executeCommandById('monocle:open-panel')");
   const label = "document.querySelector('.monocle-status-label')?.textContent";
+  check("panel asks for the companion token first", (await until(evaluate, label, "Companion token needed")) === "Companion token needed");
+  const unauthenticated = await fetch(new URL("/v1/conversations", companion.url));
+  check("companion rejects calls without its token", unauthenticated.status === 401, unauthenticated.status);
+  await evaluate(`app.plugins.plugins.monocle.setCompanionToken(${JSON.stringify(companion.token)})`);
+  check("token stays host-local", (await evaluate("app.loadLocalStorage('monocle:companion-token')")) === companion.token);
   check("panel shows Connected", (await until(evaluate, label, "Connected")) === "Connected");
   const status = await evaluate("[...document.querySelectorAll('.status-bar-item')].map(e=>e.textContent).find(t=>t.startsWith('Monocle'))");
   check("status bar shows connected", status === "Monocle: Connected", status);
@@ -224,7 +232,9 @@ try {
   const editorOk = await until(evaluate, "app.workspace.getActiveFile()?.basename === 'Ada Example' && !!app.workspace.activeEditor?.editor", true);
   check("native editor usable while disconnected", editorOk === true);
 
+  const tokenBefore = companion.token;
   companion = await startCompanion();
+  check("companion keeps its token across restarts", companion.token === tokenBefore);
   check("panel reconnects after companion restart", (await until(evaluate, label, "Connected")) === "Connected");
   await until(evaluate, `${firstAnswer}.test(${transcriptText})`, true);
   check("history survives a companion restart", true);
@@ -256,7 +266,7 @@ try {
   await evaluate(`(() => { ${q(".monocle-context-exclude")}.value = ""; ${q(".monocle-context-include")}.value = ""; })()`);
   const commandNotesBefore = noteHashes();
   const conversationCount = async () => {
-    const { conversations } = await (await fetch(new URL("/v1/conversations", companion.url))).json();
+    const { conversations } = await (await fetch(new URL("/v1/conversations", companion.url), authed())).json();
     return conversations.reduce((n, c) => n + c.executionCount, 0) + ":" + conversations.length;
   };
   const executionsBefore = await conversationCount();
@@ -376,7 +386,7 @@ try {
     const { [homePath]: _home, ...afterReview } = noteHashes();
     const { [homePath]: _homeBefore, ...beforeReview } = reviewNotesBefore;
     check("other notes unchanged by review", JSON.stringify(afterReview) === JSON.stringify(beforeReview));
-    const { changeSets } = await (await fetch(new URL("/v1/change-sets", companion.url))).json();
+    const { changeSets } = await (await fetch(new URL("/v1/change-sets", companion.url), authed())).json();
     check("decisions persist in the companion", changeSets.length === 1 && changeSets[0].counts.applied === 1 && changeSets[0].counts.rejected === 1, JSON.stringify(changeSets[0]?.counts));
     await evaluate("app.workspace.getLeavesOfType('monocle-review').forEach((l) => l.detach())");
     await evaluate("app.commands.executeCommandById('monocle:review-changes')");
@@ -412,7 +422,7 @@ try {
     check("approve all applied the eligible change", readFileSync(join(vault, "inbox", "Bulk One.md"), "utf8") === bulkNote("fx-0101", "Bulk One"));
     check("approve all never overwrote the conflicting note", readFileSync(bulkTwoPath, "utf8") === "written by the user meanwhile\n");
     check("approve all disabled once nothing is pending", (await evaluate(`${approveAll}.disabled`)) === true);
-    const bulkSets = (await (await fetch(new URL("/v1/change-sets", companion.url))).json()).changeSets;
+    const bulkSets = (await (await fetch(new URL("/v1/change-sets", companion.url), authed())).json()).changeSets;
     check(
       "approve all left the other execution untouched",
       bulkSets.length === 2 &&

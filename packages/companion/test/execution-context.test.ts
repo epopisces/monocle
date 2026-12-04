@@ -1,3 +1,4 @@
+import { authorizedFetch } from "./support/auth.js";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -20,6 +21,7 @@ const fakeCli = join(repoRoot, "packages", "cravat", "test", "fixtures", "fake-c
 let work: string;
 let vault: string;
 let running: RunningCompanion | undefined;
+const fetch = authorizedFetch(() => running);
 
 beforeAll(() => {
   // The agent's tools run as the built Monocle vault MCP server.

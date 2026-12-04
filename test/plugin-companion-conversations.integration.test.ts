@@ -1,3 +1,4 @@
+import { authorizedFetch } from "../packages/companion/test/support/auth.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +23,7 @@ const echo: ProviderAdapter = {
   },
 };
 
-const fetchLike = globalThis.fetch.bind(globalThis);
+const fetchLike = authorizedFetch(() => companion);
 
 async function run(prompt: string, conversationId?: string): Promise<ExecutionEvent[]> {
   const handle = new ExecutionClient({ endpoint: companion!.url, fetch: fetchLike }).execute(
