@@ -160,12 +160,21 @@ MONOCLE_SMOKE_LIVE=1 npm run smoke:obsidian   # same, with the real Copilot CLI 
 - **Model catalog:** discovered by parsing `copilot --help`, so a CLI release can break it.
 - **No user-presence proof:** apply, reject and approve-pending need the companion token but no proof of user
   presence. Any local process that can read the token file (i.e. runs as your OS user) can call them.
+- **Portable-settings secret check is a heuristic:** secret-looking key names are refused, but a secret stored under
+  an innocuous `notes.fields` key would sync. Keep secrets in the host config.
+- **Embedding API keys are plaintext** in the host config (`semantic.provider.apiKey`). It never syncs, but protect the
+  data directory accordingly. Remote providers stay off unless `allowRemoteProviders` is set.
 - **Conversations, proposals and the mutation log are machine-local.**
   - `mutations.jsonl` is a local log, not an audit trail.
   - Pending reviews do not follow you to another host.
-- **`/new-note` writes directly** (validated and exclusive-create) rather than through a proposal.
+- **`/new-note` writes directly** (validated and exclusive-create) rather than through a proposal. The write is
+  recorded in `mutations.jsonl` (`actor: "user"`, `command: "new-note"`).
+- **Apply can race an editor save:** if Obsidian or a sync tool saves a note in the milliseconds between Monocle's
+  base-hash check and its write, that save is overwritten.
+- **Approve all** reports changes refused for unresolved rebase markers, and superseded ones, as *skipped* (with the
+  reason), not *conflicted*.
 - **Line endings:** if a sync tool rewrites CRLF↔LF, a stale-change rebase becomes one large conflict.
 - **Plain-text diff:** the review diff is plain text, not rendered Markdown.
-- **Semantic retrieval** (Chroma and Ollama) is optional and has no HTTP search route yet. Lexical FTS5 search is the
-  baseline.
-- **SQLite:** `node:sqlite` is experimental in Node 22 and logs a warning.
+- **Semantic retrieval** (Chroma and Ollama) is optional and not exercised against a live store. Lexical FTS5 search
+  is the baseline; `/search` and the agent's `search_notes` both use it (fused with semantic results when enabled).
+- **SQLite:** `node:sqlite` is experimental in Node 22 and logs a warning. CI runs Node 22.x.
