@@ -17,6 +17,7 @@ export type NewMutationRecord = Omit<MutationRecord, "id">;
 export class MutationLog {
   private readonly records: MutationRecord[] = [];
   private writes: Promise<void> = Promise.resolve();
+  private failure: string | undefined;
 
   private constructor(private readonly file: string | undefined) {}
 
@@ -49,7 +50,13 @@ export class MutationLog {
     if (file) {
       this.writes = this.writes
         .then(() => appendFile(file, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 }))
-        .catch((err: unknown) => console.error(`Monocle: could not persist mutation record: ${(err as Error).message}`));
+        .then(
+          () => void (this.failure = undefined),
+          (err: unknown) => {
+            this.failure = `could not persist mutation record: ${(err as Error).message}`;
+            console.error(`Monocle: ${this.failure}`);
+          },
+        );
     }
     return record;
   }
@@ -64,7 +71,9 @@ export class MutationLog {
     );
   }
 
+  /** Rejects when the latest record could not be written. */
   async flush(): Promise<void> {
     await this.writes;
+    if (this.failure !== undefined) throw new Error(this.failure);
   }
 }

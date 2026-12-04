@@ -5,10 +5,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChangeSetFormatError, InvalidProposalError, ProposalStore, parseChangeSet, serializeChangeSet } from "@monocle/core";
 
 let dir: string;
+const opened: ProposalStore[] = [];
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "monocle-proposals-"));
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
+afterEach(async () => {
+  // Stores persist asynchronously; close them before deleting their directory.
+  await Promise.allSettled(opened.splice(0).map((s) => s.close()));
+  rmSync(dir, { recursive: true, force: true });
+});
+
+async function openStore(): Promise<ProposalStore> {
+  const store = await ProposalStore.open({ dir });
+  opened.push(store);
+  return store;
+}
 
 const createNote = {
   operation: "create",
@@ -30,7 +41,7 @@ const editNote = {
 
 describe("ProposalStore", () => {
   it("links multiple changes from one execution in a single change set", async () => {
-    const store = await ProposalStore.open({ dir });
+    const store = await openStore();
     const a = store.propose({ executionId: "exec-1", conversationId: "conv-1", ...createNote });
     const b = store.propose({ executionId: "exec-1", conversationId: "conv-1", ...editNote });
 
@@ -62,7 +73,7 @@ describe("ProposalStore", () => {
   });
 
   it("keeps each execution's changes isolated from other sessions", async () => {
-    const store = await ProposalStore.open({ dir });
+    const store = await openStore();
     const mine = store.propose({ executionId: "exec-1", conversationId: "conv-1", ...createNote });
     const theirs = store.propose({ executionId: "exec-2", conversationId: "conv-1", ...editNote });
     store.propose({ executionId: "exec-3", conversationId: "conv-2", ...editNote });
@@ -87,6 +98,30 @@ describe("ProposalStore", () => {
     expect(() => store.propose({ executionId: "e", ...editNote, patch: { format: "delete" } })).toThrow(InvalidProposalError);
     expect(() => store.propose({ executionId: "e", ...editNote, path: "../outside.md" })).toThrow(InvalidProposalError);
     expect(store.changeSetForExecution("e")).toBeUndefined();
+  });
+
+  it("reports a write that could not be persisted instead of swallowing it", async () => {
+    const store = await openStore();
+    rmSync(join(dir, "proposals"), { recursive: true, force: true });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    store.propose({ executionId: "exec-1", ...createNote });
+
+    await expect(store.flush()).rejects.toThrow(/could not persist change set/);
+    expect(store.persistenceError).toMatch(/could not persist change set/);
+    errors.mockRestore();
+  });
+
+  it("lets two stores on one directory persist the same change set without colliding", async () => {
+    const a = await openStore();
+    const change = a.propose({ executionId: "exec-1", ...createNote });
+    await a.flush();
+    const b = await openStore();
+    for (let i = 0; i < 20; i++) {
+      a.setStatus(a.propose({ executionId: "exec-1", ...editNote }).id, "rejected");
+      b.setStatus(b.propose({ executionId: "exec-1", ...editNote }).id, "rejected");
+    }
+    await expect(Promise.all([a.flush(), b.flush()])).resolves.toBeDefined();
+    expect(change.status).toBe("pending");
   });
 });
 

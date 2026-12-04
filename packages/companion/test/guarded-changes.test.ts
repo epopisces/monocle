@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   CHANGES_PATH,
   EXECUTIONS_PATH,
@@ -179,6 +179,31 @@ describe("guarded managed changes", () => {
     expect(await post(changeApplyPath(successor.id))).toMatchObject({ status: 409, body: { error: { code: "unresolved_conflict" } } });
     expect(readFileSync(join(vault, path), "utf8")).toBe(edited);
   }, 30_000);
+
+  it("does not report a decision as successful when it could not be persisted", async () => {
+    freshVault();
+    const dataDir = join(work, "data");
+    running = await startCompanion({ port: 0, adapter: proposingAgent([]), index, vault: { root: vault }, writes: {}, dataDir });
+    const pending = running.proposals.propose({
+      executionId: "exec-x",
+      operation: "create",
+      path: "inbox/Harbor.md",
+      base: { content: null },
+      patch: { format: "replace", content: note("fx-0100", "Harbor") },
+      risk: "low",
+    });
+    await running.proposals.flush();
+    rmSync(join(dataDir, "proposals"), { recursive: true, force: true });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const rejected = await post<{ error: { code: string; message: string } }>(changeRejectPath(pending.id));
+
+    expect(rejected).toMatchObject({ status: 500, body: { error: { code: "persistence_failed" } } });
+    expect(rejected.body.error.message).toMatch(/could not persist change set/);
+    await running.close().catch(() => {});
+    running = undefined;
+    errors.mockRestore();
+  });
 
   it("only accepts proposals carrying a live execution's token", async () => {
     freshVault();

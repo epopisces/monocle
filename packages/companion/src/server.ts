@@ -247,6 +247,16 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     };
   }
 
+  /** Replies only once the decision is on disk; an unpersisted decision would be undone by a restart. */
+  async function sendPersisted(res: ServerResponse, body: unknown): Promise<void> {
+    try {
+      await Promise.all([proposals.flush(), mutations.flush()]);
+    } catch (err) {
+      return sendJson(res, 500, { error: { code: "persistence_failed", message: (err as Error).message } });
+    }
+    sendJson(res, 200, body);
+  }
+
   async function decideChange(req: IncomingMessage, res: ServerResponse, decide: () => ChangeDecisionResponse): Promise<void> {
     // Requiring JSON forces a CORS preflight for browser callers, so a web page cannot fire a "simple" POST.
     if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
@@ -258,14 +268,16 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     } catch {
       return sendJson(res, 413, { error: { code: "invalid_change", message: "request body too large" } });
     }
+    let decided: ChangeDecisionResponse;
     try {
-      sendJson(res, 200, decide());
+      decided = decide();
     } catch (err) {
       if (!(err instanceof ChangeRejectedError)) throw err;
       // The change exists (checked by the router), so `invalid_change` here means it was already decided.
       const status = err.code === "invalid_change" ? 409 : REJECTION_STATUS[err.code];
-      sendJson(res, status, { error: { code: err.code, message: err.message } });
+      return sendJson(res, status, { error: { code: err.code, message: err.message } });
     }
+    await sendPersisted(res, decided);
   }
 
   /** IMM-56: approves the pending changes of one execution only; the body may carry the user's reviewed snapshot. */
@@ -292,7 +304,7 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     const result = approvePendingChanges({ applier: changes!, proposals }, executionId, {
       ...(changeIds !== undefined && { changeIds }),
     });
-    sendJson(res, 200, result satisfies ApprovePendingResponse);
+    await sendPersisted(res, result satisfies ApprovePendingResponse);
   }
 
   async function proposeChange(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -314,12 +326,14 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
     const input = parseProposeChange(body);
     if (typeof input === "string") return sendJson(res, 400, { error: { code: "invalid_change", message: input } });
+    let proposed;
     try {
-      sendJson(res, 200, changes!.propose({ ...input, ...owner }));
+      proposed = changes!.propose({ ...input, ...owner });
     } catch (err) {
       if (!(err instanceof ChangeRejectedError)) throw err;
-      sendJson(res, REJECTION_STATUS[err.code], { error: { code: err.code, message: err.message } });
+      return sendJson(res, REJECTION_STATUS[err.code], { error: { code: err.code, message: err.message } });
     }
+    await sendPersisted(res, proposed);
   }
 
   async function startExecution(req: IncomingMessage, res: ServerResponse): Promise<void> {

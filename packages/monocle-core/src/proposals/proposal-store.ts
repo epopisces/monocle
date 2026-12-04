@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   CHANGE_SET_FORMAT,
@@ -135,6 +135,8 @@ export function parseChangeSet(text: string): ChangeSet {
 export class ProposalStore {
   private readonly sets = new Map<string, ChangeSet>();
   private readonly writes = new Map<string, Promise<void>>();
+  /** Last persistence failure per change set; cleared when a later write of that set succeeds. */
+  private readonly failures = new Map<string, string>();
   private readonly dir: string | undefined;
   private readonly now: () => Date;
   private closed = false;
@@ -245,14 +247,27 @@ export class ProposalStore {
     return updated;
   }
 
-  /** Resolves once every write issued so far has reached disk. */
+  /**
+   * Why the latest write of some change set did not reach disk, or `undefined` when everything written so far is
+   * persisted. A decision that is not persisted would be `pending` again after a restart.
+   */
+  get persistenceError(): string | undefined {
+    return this.failures.values().next().value;
+  }
+
+  /** Resolves once every write issued so far has reached disk; rejects when any of them failed. */
   async flush(): Promise<void> {
     await Promise.all(this.writes.values());
+    const error = this.persistenceError;
+    if (error !== undefined) throw new Error(error);
   }
 
   async close(): Promise<void> {
-    await this.flush();
-    this.closed = true;
+    try {
+      await this.flush();
+    } finally {
+      this.closed = true;
+    }
   }
 
   private save(set: ChangeSet): void {
@@ -262,15 +277,26 @@ export class ProposalStore {
     const file = join(dir, `${set.id}.json`);
     const previous = this.writes.get(set.id) ?? Promise.resolve();
     const write = previous.then(async () => {
-      const temp = `${file}.${process.pid}.tmp`;
-      await writeFile(temp, serializeChangeSet(set), { encoding: "utf8", mode: 0o600 });
-      await renameWithRetry(temp, file);
+      // Unique per write: two stores in one process may persist the same set.
+      const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        await writeFile(temp, serializeChangeSet(set), { encoding: "utf8", mode: 0o600 });
+        await renameWithRetry(temp, file);
+      } catch (err) {
+        await unlink(temp).catch(() => {});
+        throw err;
+      }
     });
     this.writes.set(
       set.id,
-      write.catch((err: unknown) => {
-        console.error(`Monocle: could not persist change set ${set.id}: ${(err as Error).message}`);
-      }),
+      write.then(
+        () => void this.failures.delete(set.id),
+        (err: unknown) => {
+          const message = `could not persist change set ${set.id}: ${(err as Error).message}`;
+          this.failures.set(set.id, message);
+          console.error(`Monocle: ${message}`);
+        },
+      ),
     );
   }
 }
