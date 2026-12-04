@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import type { NoteCreationErrorCode, NoteValidation } from "@monocle/contracts";
 import { noteId, parseNote } from "../note-index/markdown.js";
 import { DuplicateNoteIdError, type NoteIndex } from "../note-index/note-index.js";
+import { resolvesInsideVault } from "../vault-tools/vault-reader.js";
 import { validateNote } from "./validate-note.js";
 
 /** What the user asks for. Monocle assigns the path and ID; a {@link NoteRenderer} produces the content. */
@@ -229,12 +230,20 @@ export function commandNoteRenderer(options: CommandNoteRendererOptions): NoteRe
 /** Characters Obsidian refuses in file names or that break `[[wikilinks]]`. */
 const FORBIDDEN_TITLE = /[*"\\/<>:|?#^[\]]/;
 
+/** Device names Windows will not create as files, with or without an extension. */
+const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])$/i;
+
 function checkTitle(title: string): string {
   const trimmed = title.trim();
   if (!trimmed) throw new NoteCreationError("invalid_title", "Title is empty; give the note a title");
   if (FORBIDDEN_TITLE.test(trimmed)) {
     throw new NoteCreationError("invalid_title", `Title "${trimmed}" cannot contain any of * " \\ / < > : | ? # ^ [ ]; rename it and try again`);
   }
+  if (trimmed.startsWith(".")) {
+    throw new NoteCreationError("invalid_title", `Title "${trimmed}" starts with "."; the note would be hidden and never indexed`);
+  }
+  if (trimmed.endsWith(".")) throw new NoteCreationError("invalid_title", `Title "${trimmed}" ends with "."; Windows cannot keep that file name`);
+  if (WINDOWS_RESERVED.test(trimmed)) throw new NoteCreationError("invalid_title", `Title "${trimmed}" is a reserved device name on Windows; rename it`);
   return trimmed;
 }
 
@@ -320,6 +329,13 @@ export function planNote(index: NoteIndex, request: NoteRequest, options: Create
 export function createNote(index: NoteIndex, request: NoteRequest, options: CreateNoteOptions = {}): CreatedNote {
   const plan = planNote(index, request, options);
   const target = join(index.vaultRoot, plan.path);
+  if (!index.isIndexable(plan.path)) {
+    throw new NoteCreationError("invalid_title", `${plan.path} is not an indexable note path; choose a different title or folder`);
+  }
+  // Symlinks or junctions inside the vault must not redirect the write (or the folder creation) outside it.
+  if (!resolvesInsideVault(index.vaultRoot, plan.path)) {
+    throw new NoteCreationError("invalid_folder", `Folder "${plan.path.split("/").slice(0, -1).join("/")}" resolves outside the vault; choose a folder inside it`);
+  }
   mkdirSync(dirname(target), { recursive: true });
   let fd: number;
   try {

@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,6 +102,33 @@ describe("create note", () => {
 
     expect(attempt).toThrow(expect.objectContaining({ code, message: expect.stringContaining(message) }));
     expect(existsSync(join(work, "outside"))).toBe(false);
+  });
+
+  it("never writes through a folder junction that leads outside the vault", () => {
+    const outside = join(work, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(vault, "linked"), "junction");
+    const attempt = () => createNote(index, { title: "Escape", template: "Fixture Template", folder: "linked", fields: { type: "capture" } }, { now });
+
+    expect(attempt).toThrow(expect.objectContaining({ code: "invalid_folder", message: expect.stringContaining("outside the vault") }));
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it("never creates a folder beneath a junction that leads outside the vault", () => {
+    const outside = join(work, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, join(vault, "linked"), "junction");
+    const attempt = () => createNote(index, { title: "Escape", template: "Fixture Template", folder: "linked/deeper", fields: { type: "capture" } }, { now });
+
+    expect(attempt).toThrow(expect.objectContaining({ code: "invalid_folder" }));
+    expect(readdirSync(outside)).toEqual([]);
+  });
+
+  it.each([".hidden", "CON", "nul", "com1", "Trailing dot."])("rejects the title %j, whose file the index or Windows would not keep", (title) => {
+    const attempt = () => createNote(index, { title, template: "Fixture Template", fields: { type: "capture" } }, { now });
+
+    expect(attempt).toThrow(expect.objectContaining({ code: "invalid_title" }));
+    expect(readdirSync(join(vault, "inbox")).some((n) => n.toLowerCase().startsWith(title.trim().toLowerCase()))).toBe(false);
   });
 
   it("treats a title that differs only in case from an existing note as taken", () => {

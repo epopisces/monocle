@@ -1,5 +1,5 @@
-import { closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { isPortableNotePath } from "@monocle/contracts";
 import type {
   ChangeDecisionResponse,
@@ -13,7 +13,7 @@ import type {
 } from "@monocle/contracts";
 import { noteId, parseNote } from "../note-index/markdown.js";
 import { DuplicateNoteIdError, type NoteIndex } from "../note-index/note-index.js";
-import { VaultExclusions } from "../vault-tools/vault-reader.js";
+import { resolvesInsideVault, VaultExclusions } from "../vault-tools/vault-reader.js";
 import type { MutationLog } from "./mutation-log.js";
 import { contentHash, type ProposalStore } from "./proposal-store.js";
 import { hasRebaseConflict, threeWayMerge } from "./three-way-merge.js";
@@ -148,26 +148,8 @@ export class ChangeApplier {
     if (!(policy.operations ?? OPERATIONS).includes(operation)) {
       throw new ChangeRejectedError("not_permitted", `${operation} is not permitted by the write policy`);
     }
-    if (!index.isIndexable(path) || new VaultExclusions(policy.exclude).has(path) || !this.insideVault(path)) {
+    if (!index.isIndexable(path) || new VaultExclusions(policy.exclude).has(path) || !resolvesInsideVault(this.options.index.vaultRoot, path)) {
       throw new ChangeRejectedError("not_permitted", `${path} is not writable`);
-    }
-  }
-
-  /** The nearest existing ancestor must resolve inside the vault, so symlinks/junctions cannot redirect a write. */
-  private insideVault(path: string): boolean {
-    const root = realpathSync.native(this.options.index.vaultRoot);
-    let probe = join(this.options.index.vaultRoot, path);
-    for (;;) {
-      try {
-        const real = realpathSync.native(probe);
-        const rel = relative(root, real);
-        return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
-        const parent = dirname(probe);
-        if (parent === probe) return false;
-        probe = parent;
-      }
     }
   }
 

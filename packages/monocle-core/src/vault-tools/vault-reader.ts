@@ -1,5 +1,5 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { scanVault } from "../note-index/scan.js";
 
 /** Largest note body returned by one read; longer notes are cut and flagged. */
@@ -49,6 +49,26 @@ export function checkVaultRelativePath(path: string): string {
   }
   if (segments.some((s) => s.startsWith("."))) throw new VaultAccessError(`hidden files and folders are not accessible: ${path}`);
   return segments.join("/");
+}
+
+/**
+ * Whether a vault-relative path, once written, would land inside the vault: its nearest existing ancestor must
+ * resolve (through any symlinks or junctions) to the vault root or below. Guards every Monocle write.
+ */
+export function resolvesInsideVault(vaultRoot: string, path: string): boolean {
+  const root = realpathSync.native(vaultRoot);
+  let probe = join(vaultRoot, path);
+  for (;;) {
+    try {
+      const rel = relative(root, realpathSync.native(probe));
+      return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      const parent = dirname(probe);
+      if (parent === probe) return false;
+      probe = parent;
+    }
+  }
 }
 
 /** Compiled exclusion list. Matching is case-insensitive because vault file systems often are. */
