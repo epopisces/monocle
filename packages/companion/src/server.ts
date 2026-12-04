@@ -403,23 +403,26 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
     });
-    for await (let event of execution.events) {
-      if (event.type === "started") event = { ...event, conversationId: conversation.id };
-      else if (event.type === "delta") streamed += event.text;
-      else if (isTerminalExecutionEvent(event)) {
-        terminal = true;
-        const providerSession = sessionOutcome(plan, event.providerSession);
-        if (providerSession) event = { ...event, providerSession };
-        conversations.finishExecution(conversation.id, execution.id, {
-          status: event.type,
-          ...(providerSession && { providerSession }),
-          ...(event.type === "completed" ? { response: event.text } : streamed && { response: streamed }),
-          ...(event.type === "failed" && { error: event.error }),
-        });
+    try {
+      for await (let event of execution.events) {
+        if (event.type === "started") event = { ...event, conversationId: conversation.id };
+        else if (event.type === "delta") streamed += event.text;
+        else if (isTerminalExecutionEvent(event)) {
+          terminal = true;
+          const providerSession = sessionOutcome(plan, event.providerSession);
+          if (providerSession) event = { ...event, providerSession };
+          conversations.finishExecution(conversation.id, execution.id, {
+            status: event.type,
+            ...(providerSession && { providerSession }),
+            ...(event.type === "completed" ? { response: event.text } : streamed && { response: streamed }),
+            ...(event.type === "failed" && { error: event.error }),
+          });
+        }
+        if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`);
       }
-      if (!res.writableEnded && !res.destroyed) res.write(`${JSON.stringify(event)}\n`);
+    } finally {
+      if (token !== undefined) executionTokens.delete(token);
     }
-    if (token !== undefined) executionTokens.delete(token);
     res.end();
   }
 

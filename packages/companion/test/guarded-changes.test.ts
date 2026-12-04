@@ -205,6 +205,29 @@ describe("guarded managed changes", () => {
     errors.mockRestore();
   });
 
+  it("revokes an execution's token even when its stream fails", async () => {
+    freshVault();
+    let token = "";
+    const agent: ProviderAdapter = {
+      id: "broken",
+      async *run(_request, _signal, options) {
+        token = options?.tools?.mcpServers.find((s) => s.name === "monocle_changes")?.env?.["MONOCLE_EXECUTION_TOKEN"] ?? "";
+        // Not JSON-serializable: the companion's stream loop throws while writing it.
+        yield { type: "delta", text: 1n as unknown as string };
+      },
+    };
+    running = await startCompanion({ port: 0, adapter: agent, index, vault: { root: vault }, writes: {} });
+    await fetch(new URL(EXECUTIONS_PATH, running.url), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ prompt: "tidy my notes" }),
+    }).then((r) => r.text()).catch(() => "");
+    expect(token).not.toBe("");
+
+    const body = { operation: "create", path: "inbox/Late.md", content: note("fx-0100", "Late") };
+    expect((await post(CHANGES_PATH, body, { "x-monocle-execution-token": token })).status).toBe(401);
+  });
+
   it("only accepts proposals carrying a live execution's token", async () => {
     freshVault();
     running = await startCompanion({ port: 0, adapter: proposingAgent([]), index, vault: { root: vault }, writes: {} });
