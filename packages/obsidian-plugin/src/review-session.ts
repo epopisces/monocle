@@ -17,10 +17,17 @@ import type { FetchLike } from "./execution-client.js";
 
 /**
  * Result of a review decision. `ok` means the companion decided (the outcome may still be `conflicted` or
- * `failed`, with `reasons`); otherwise the companion refused the request (e.g. 409 already decided, 403 writes off).
+ * `failed`, with `reasons`, or `superseded` with the rebased `successor`); otherwise the companion refused the
+ * request (e.g. 409 already decided or unresolved rebase conflict, 403 writes off).
  */
 export type ReviewDecision =
-  | { readonly ok: true; readonly outcome: ChangeOutcome; readonly reasons: readonly string[]; readonly change: ChangeProposal }
+  | {
+      readonly ok: true;
+      readonly outcome: ChangeOutcome;
+      readonly reasons: readonly string[];
+      readonly change: ChangeProposal;
+      readonly successor?: ChangeProposal;
+    }
   | ReviewRefusal;
 
 export interface ReviewRefusal {
@@ -111,7 +118,13 @@ export class ChangeReviewClient {
     const body = await readJson(res);
     if (res.ok) {
       const decided = body as ChangeDecisionResponse;
-      return { ok: true, outcome: decided.outcome, reasons: decided.reasons, change: decided.change };
+      return {
+        ok: true,
+        outcome: decided.outcome,
+        reasons: decided.reasons,
+        change: decided.change,
+        ...(decided.successor !== undefined && { successor: decided.successor }),
+      };
     }
     return refusal(res.status, body);
   }
@@ -241,7 +254,11 @@ export class ReviewSession {
   private async decide(decision: "apply" | "reject"): Promise<ReviewDecision> {
     const change = this.current;
     const result = await this.client.decide(change.id, decision);
-    if (result.ok) this.replace(result.change);
+    if (result.ok && result.successor) {
+      // A stale change was re-issued as a new pending change: show that one for review next.
+      await this.reload();
+      this.select(result.successor.id);
+    } else if (result.ok) this.replace(result.change);
     else await this.reload();
     return result;
   }

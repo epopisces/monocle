@@ -27,6 +27,7 @@ export * from "./proposals/proposal-store.js";
 export * from "./proposals/mutation-log.js";
 export * from "./proposals/change-applier.js";
 export * from "./proposals/bulk-approval.js";
+export * from "./proposals/three-way-merge.js";
 export * from "./index-service.js";
 export * from "./operations/validate-note.js";
 export * from "./operations/create-note.js";

@@ -125,19 +125,20 @@ describe("Obsidian plugin change review → companion", () => {
     expect(running.proposals.getChange(foreign.id)?.status).toBe("pending");
   });
 
-  it("cannot write past the companion's guard: a stale change conflicts and the note is left as it is", async () => {
+  it("cannot write past the companion's guard: a stale change is re-issued as a new pending change to review", async () => {
     const { client, running } = await start();
-    seed(running);
+    const { modify } = seed(running);
     const session = (await ReviewSession.open(client, "exec-1"))!;
     const edited = `${read(ADA)}\nEdited in Obsidian meanwhile.\n`;
     writeFileSync(join(vault, ADA), edited);
 
     const decision = await session.accept();
 
-    expect(decision).toMatchObject({ ok: true, outcome: "conflicted" });
-    expect(decision.ok && decision.reasons.length).toBeGreaterThan(0);
-    expect(session.current.status).toBe("conflicted");
+    expect(decision).toMatchObject({ ok: true, outcome: "superseded", change: { id: modify.id, status: "superseded" } });
     expect(read(ADA)).toBe(edited);
+    expect(session.changes.map((c) => c.status)).toEqual(["superseded", "pending", "pending", "pending"]);
+    expect(session.current).toMatchObject({ status: "pending", predecessorId: modify.id });
+    expect(session.documents()).toEqual({ before: edited, after: edited.replace("# Ada Example", "# Ada Example (reviewed)") });
   });
 
   it("reports a change decided elsewhere and shows its current status", async () => {
@@ -176,21 +177,22 @@ describe("Obsidian plugin change review → companion", () => {
       ok: true,
       response: {
         executionId: "exec-1",
-        counts: { applied: 2, skipped: 1, conflicted: 1, failed: 0 },
+        counts: { applied: 2, skipped: 2, conflicted: 0, failed: 0 },
         results: [
-          { changeId: modify.id, outcome: "conflicted" },
+          { changeId: modify.id, outcome: "skipped" },
           { changeId: create.id, outcome: "applied" },
           { changeId: remove.id, outcome: "applied" },
           { changeId: late.id, outcome: "skipped" },
         ],
       },
     });
-    expect(describeBulkApproval(result).split("\n")).toEqual([
-      "Monocle: approve all pending: 2 applied, 1 skipped, 1 conflicted, 0 failed",
-      `conflicted: ${ADA} (${ADA} changed since the proposal was made)`,
-      "skipped: inbox/Late.md (proposed after the review started; review it individually)",
-    ]);
-    expect(session.changes.map((c) => c.status)).toEqual(["conflicted", "applied", "applied", "pending"]);
+    const lines = describeBulkApproval(result).split("\n");
+    expect(lines[0]).toBe("Monocle: approve all pending: 2 applied, 2 skipped, 0 conflicted, 0 failed");
+    expect(lines[1]).toMatch(new RegExp(`^skipped: ${ADA} \\(${ADA} changed since the proposal was made; rebased onto the current note as new pending change `));
+    expect(lines[2]).toBe("skipped: inbox/Late.md (proposed after the review started; review it individually)");
+    expect(lines).toHaveLength(3);
+    expect(session.changes.map((c) => c.status)).toEqual(["superseded", "applied", "applied", "pending", "pending"]);
+    expect(session.changes[4]?.predecessorId).toBe(modify.id);
     expect(read(ADA)).toBe(edited);
     expect(read("inbox/Harbor.md")).toBe(note("fx-0100", "Harbor"));
     expect(() => read("Home.md")).toThrow();

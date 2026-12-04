@@ -144,17 +144,29 @@ export interface ProposeChangeRequest {
 /**
  * - `applied`: written to the vault (auto-applied low-risk change, or an approved one);
  * - `pending`: recorded for review;
- * - `rejected` / `conflicted` / `failed`: see {@link ChangeStatus}.
+ * - `rejected` / `conflicted` / `failed`: see {@link ChangeStatus};
+ * - `superseded` (IMM-57): the approved change was stale, so it was not written; it was rebased onto the note's
+ *   current content and re-issued as {@link ChangeDecisionResponse.successor}, a new `pending` change that the
+ *   approval does not cover.
  */
-export type ChangeOutcome = "applied" | "pending" | "rejected" | "conflicted" | "failed";
+export type ChangeOutcome = "applied" | "pending" | "rejected" | "conflicted" | "failed" | "superseded";
 
 /** Body of `POST {@link CHANGES_PATH}`, `.../apply` and `.../reject`. */
 export interface ChangeDecisionResponse {
   readonly change: ChangeProposal;
   readonly outcome: ChangeOutcome;
-  /** Why the change was classified high-risk, or why it conflicted/failed. */
+  /** Why the change was classified high-risk, or why it conflicted/failed/was superseded. */
   readonly reasons: readonly string[];
+  /** With outcome `superseded`: the rebased change (`predecessorId` = `change.id`), always `pending`. */
+  readonly successor?: ChangeProposal;
 }
+
+/** Marker lines framing an unresolved region in an ambiguous rebase; such a change cannot be applied. */
+export const REBASE_CONFLICT_MARKERS = {
+  current: "<<<<<<< current note",
+  separator: "=======",
+  proposed: ">>>>>>> proposed change",
+} as const;
 
 /** Why a proposal was refused outright (nothing recorded) or why an approved change failed validation. */
 export type ChangeRejectionCode =
@@ -164,11 +176,12 @@ export type ChangeRejectionCode =
   | "not_found"
   | "duplicate_id"
   | "missing_id"
-  | "frontmatter_invalid";
+  | "frontmatter_invalid"
+  | "unresolved_conflict";
 
 /** Who decided: the agent's own low-risk auto-apply, or the user. */
 export type MutationActor = "agent" | "user";
-export type MutationDecision = "auto-applied" | "approved" | "rejected" | "conflicted" | "failed";
+export type MutationDecision = "auto-applied" | "approved" | "rejected" | "conflicted" | "failed" | "superseded";
 
 /**
  * Lightweight managed mutation record (D06 "minimal change history"): one per decision on a change. Not an audit
@@ -214,8 +227,9 @@ export interface ApprovePendingRequest {
 
 /**
  * - `applied`: written through the guarded apply;
- * - `skipped`: left `pending` for individual review (rebased proposal, or not in the reviewed snapshot) or
- *   already decided;
+ * - `skipped`: left `pending` for individual review (rebased proposal, or not in the reviewed snapshot),
+ *   already decided, or `superseded` by the approval (IMM-57: stale, re-issued as a new pending successor that this
+ *   pass does not approve) or refused as an `unresolved_conflict`;
  * - `conflicted` / `failed`: the guarded apply refused it; `reasons` say why. A change the write policy refuses
  *   stays `pending` (`failed` here, with the error).
  */
