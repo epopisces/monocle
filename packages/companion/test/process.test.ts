@@ -1,7 +1,7 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { cpSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -74,6 +74,45 @@ describe("companion process (restart smoke test)", () => {
 });
 
 describe("companion process with a vault", () => {
+  it("starts from a host-local config file combined with the vault's portable settings", async () => {
+    const work = mkdtempSync(join(tmpdir(), "monocle-companion-config-"));
+    try {
+      const vault = join(work, "vault");
+      cpSync(join(repoRoot, "fixtures", "vault"), vault, { recursive: true });
+      mkdirSync(join(vault, ".obsidian", "plugins", "monocle"), { recursive: true });
+      writeFileSync(join(vault, ".obsidian", "plugins", "monocle", "portable-settings.json"), JSON.stringify({ exclude: ["templates"] }));
+      const config = join(work, "host", "config.json");
+      mkdirSync(dirname(config), { recursive: true });
+      writeFileSync(config, JSON.stringify({ vault, stateDir: join(work, "state") }));
+
+      const { child, url } = await launch(0, ["--config", config]);
+      const body = (await (await fetch(new URL(INDEX_HEALTH_PATH, url))).json()) as { level: string; lexical: { notes: number } };
+      expect(body).toMatchObject({ level: "healthy", lexical: { notes: 7 } });
+      child.kill();
+      await exited(child);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("refuses to start when the synced portable settings contain a secret", async () => {
+    const work = mkdtempSync(join(tmpdir(), "monocle-companion-config-"));
+    try {
+      const vault = join(work, "vault");
+      mkdirSync(join(vault, ".obsidian", "plugins", "monocle"), { recursive: true });
+      writeFileSync(join(vault, ".obsidian", "plugins", "monocle", "portable-settings.json"), JSON.stringify({ apiToken: "x" }));
+      const result = spawnSync(process.execPath, [cli, "--port", "0", "--vault", vault, "--state-dir", join(work, "state")], {
+        env: { ...process.env, MONOCLE_DATA_DIR: dataDir },
+        encoding: "utf8",
+        timeout: 20_000,
+      });
+      expect(result.status).toBe(2);
+      expect(result.stderr).toMatch(/apiToken looks like a secret/);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("indexes the vault given on the command line and serves its health", async () => {
     const work = mkdtempSync(join(tmpdir(), "monocle-companion-vault-"));
     try {

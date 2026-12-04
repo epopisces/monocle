@@ -6,6 +6,7 @@ authoritative; indexes are derived per host.
 
 - Planning, spec and tickets: [`docs/`](docs/README.md)
 - Asset inventory and real-vault discovery plan: [`docs/bootstrap/`](docs/bootstrap/ASSET-INVENTORY.md)
+- Install, configuration (host-local vs portable), second host, upgrade and known limitations: [`docs/INSTALL.md`](docs/INSTALL.md)
 - Archived legacy app (read-only reference): [`legacy/`](legacy/README.md)
 
 ## Development
@@ -34,6 +35,7 @@ Tests use the synthetic vault in [`fixtures/vault`](fixtures/README.md). Never p
 The companion is a separate process with its own lifecycle; Obsidian never starts or stops it.
 
 ```sh
+npm run companion -- --config <file>    # host-local config; see docs/INSTALL.md
 npm run companion                       # listens on http://127.0.0.1:48765 (loopback only)
 npm run companion -- --port 49000       # or MONOCLE_COMPANION_PORT / MONOCLE_COMPANION_HOST
 npm run bundle:plugin -- --vault <vault> # installs main.js, manifest.json, styles.css into <vault>/.obsidian/plugins/monocle
@@ -50,8 +52,9 @@ Override the executable path with `OBSIDIAN_EXE` if needed.
 
 The panel's prompt box sends free-form requests to Cravat, which runs them through the installed **GitHub Copilot
 CLI** (`copilot`, signed in via `copilot login`). Point the companion at a specific executable with
-`MONOCLE_COPILOT_PATH` (must be a real executable, not an npm `.cmd` shim). Executions run with **no tools** in an empty
-scratch directory, so the agent cannot read or change files yet. The answer streams into the panel with its execution
+`MONOCLE_COPILOT_PATH` (must be a real executable, not an npm `.cmd` shim). Executions run in an empty scratch directory
+with only Monocle's MCP tools: read-only `monocle_vault` (read/list/search, honouring exclusions) and, when writes are
+enabled on that host, `monocle_changes` (`propose_change`, applied or held for review under the D06 risk policy). The answer streams into the panel with its execution
 ID; **Cancel** (or closing the panel) stops the Copilot process. `npm run smoke:obsidian` uses a fake Copilot CLI;
 `MONOCLE_SMOKE_LIVE=1 npm run smoke:obsidian` exercises the real one (one premium request).
 

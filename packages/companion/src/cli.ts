@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 /**
  * Standalone companion launcher. Runs independently of Obsidian; stop it with Ctrl+C / SIGTERM.
+ * Settings come from (highest first) these flags, MONOCLE_* environment variables, a host-local JSON config file
+ * (--config <file>, MONOCLE_CONFIG, or config.json in the data directory when present; never inside the vault) and portable
+ * non-secret settings synced in the vault (.obsidian/plugins/monocle/portable-settings.json). See docs/INSTALL.md.
  * Options: --host <loopback> --port <n> (or MONOCLE_COMPANION_HOST / MONOCLE_COMPANION_PORT);
  * --data-dir <dir> (or MONOCLE_DATA_DIR) holds machine-local conversations (never inside a synced vault; default
  * %LOCALAPPDATA%\Monocle, ~/Library/Application Support/Monocle or $XDG_STATE_HOME/monocle);
@@ -16,7 +19,6 @@
  * paths whose changes always need review. Excluded paths are never written.
  */
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -25,14 +27,15 @@ import {
   createSemanticIndexFromConfig,
   openIndexService,
   type IndexService,
-  type SemanticConfig,
 } from "@monocle/core";
 import type { CompanionNotesOptions } from "./command-routes.js";
 import { defaultDataDir } from "./data-dir.js";
 import { startCompanion } from "./server.js";
+import { SettingsError, resolveCompanionSettings, type CompanionSettings } from "./settings.js";
 
 const { values } = parseArgs({
   options: {
+    config: { type: "string" },
     host: { type: "string" },
     port: { type: "string" },
     "data-dir": { type: "string" },
@@ -52,35 +55,26 @@ const { values } = parseArgs({
   strict: true,
 });
 
-const host = values.host ?? process.env.MONOCLE_COMPANION_HOST;
-const dataDir = resolve(
-  values["data-dir"] || process.env.MONOCLE_DATA_DIR || defaultDataDir(process.platform, process.env, homedir()),
-);
-const portText = values.port ?? process.env.MONOCLE_COMPANION_PORT;
-const port = portText === undefined ? undefined : Number(portText);
-if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
-  console.error(`Invalid port: ${portText}`);
+const defaultData = defaultDataDir(process.platform, process.env, homedir());
+const configHome = values["data-dir"] || process.env.MONOCLE_DATA_DIR || defaultData;
+let settings: CompanionSettings;
+try {
+  settings = resolveCompanionSettings({ flags: values, env: process.env, defaultConfigPath: join(configHome, "config.json") });
+} catch (err) {
+  if (!(err instanceof SettingsError)) throw err;
+  console.error(err.message);
   process.exit(2);
 }
+const dataDir = resolve(settings.dataDir ?? defaultData);
 
 function noteOptions(): CompanionNotesOptions | undefined {
-  const template = values["note-template"];
-  if (!template) return undefined;
-  const fields: Record<string, string> = {};
-  for (const pair of values["note-field"] ?? []) {
-    const eq = pair.indexOf("=");
-    if (eq <= 0) {
-      console.error(`Invalid --note-field ${pair}: expected key=value`);
-      process.exit(2);
-    }
-    fields[pair.slice(0, eq)] = pair.slice(eq + 1);
-  }
-  const renderer = values["note-renderer"];
+  const n = settings.notes;
+  if (!n) return undefined;
   return {
-    template,
-    fields,
-    ...(values["note-folder"] !== undefined && { folder: values["note-folder"] }),
-    ...(renderer && { renderer: commandNoteRenderer({ command: renderer, args: values["note-renderer-arg"] ?? [] }) }),
+    template: n.template,
+    fields: n.fields,
+    ...(n.folder !== undefined && { folder: n.folder }),
+    ...(n.renderer && { renderer: commandNoteRenderer({ command: n.renderer, args: n.rendererArgs }) }),
   };
 }
 const notes = noteOptions();
@@ -88,40 +82,46 @@ const notes = noteOptions();
 function openIndex(vaultArg: string): IndexService {
   const vaultRoot = resolve(vaultArg);
   const stateDir =
-    values["state-dir"] ??
+    settings.stateDir ??
     join(homedir(), ".monocle", "state", createHash("sha256").update(vaultRoot).digest("hex").slice(0, 16));
-  const semanticConfig = values["semantic-config"]
-    ? (JSON.parse(readFileSync(values["semantic-config"], "utf8")) as SemanticConfig)
-    : undefined;
   return openIndexService({
     vaultRoot,
     stateDir,
-    ...(values.exclude && { excludeFolders: values.exclude }),
-    semantic: (deps) => createSemanticIndexFromConfig(semanticConfig, deps),
+    ...(settings.exclude.length > 0 && { excludeFolders: settings.exclude }),
+    semantic: (deps) => createSemanticIndexFromConfig(settings.semantic, deps),
   });
 }
 
 let index: IndexService | undefined;
 try {
-  const vault = values.vault ?? process.env.MONOCLE_VAULT;
+  const vault = settings.vault;
   index = vault ? openIndex(vault) : undefined;
   const companion = await startCompanion({
-    ...(host && { host }),
-    ...(port !== undefined && { port }),
+    ...(settings.host && { host: settings.host }),
+    ...(settings.port !== undefined && { port: settings.port }),
     ...(index && { index }),
-    ...(vault && { vault: { root: resolve(vault), exclude: values.exclude ?? [] } }),
+    ...(vault && { vault: { root: resolve(vault), exclude: settings.exclude } }),
     ...(notes && { notes }),
-    ...(values.writes && {
+    ...(settings.writes && {
       writes: {
-        autoApply: !values["review-all"],
-        exclude: values.exclude ?? [],
-        sensitive: values.sensitive ?? [],
+        autoApply: !settings.writes.reviewAll,
+        exclude: settings.exclude,
+        sensitive: settings.writes.sensitive,
       },
     }),
     dataDir,
   });
   // One JSON line on stdout so supervisors and tests can discover the bound URL.
-  console.log(JSON.stringify({ event: "listening", url: companion.url, instanceId: companion.health.instanceId, dataDir }));
+  console.log(
+    JSON.stringify({
+      event: "listening",
+      url: companion.url,
+      instanceId: companion.health.instanceId,
+      dataDir,
+      ...(settings.sources.hostConfig && { hostConfig: settings.sources.hostConfig }),
+      ...(settings.sources.portable && { portableSettings: settings.sources.portable }),
+    }),
+  );
   const shutdown = () =>
     void companion.close().then(() => {
       index?.close();
