@@ -50,6 +50,7 @@ import {
   type WritePolicy,
 } from "@monocle/core";
 import { handleIndexRoute, INDEX_ROUTE_PREFIX } from "./index-routes.js";
+import { readJsonBody, sendJson, SMALL_BODY_BYTES, type BodyError } from "./http.js";
 import { handleCommandRoute, planAgenticCommand, type CompanionNotesOptions } from "./command-routes.js";
 import { CopilotCliAdapter, ExecutionManager, type ExecutionToolset, type ProviderAdapter } from "@monocle/cravat";
 import { ContextError, prepareExecution, type CompanionVaultOptions, type PreparedExecution } from "./context.js";
@@ -120,14 +121,7 @@ function hostnameOf(hostHeader: string | undefined): string | undefined {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-  res.end(JSON.stringify(body));
-}
-
 const sendError = (res: ServerResponse, status: number, error: ExecutionError) => sendJson(res, status, { error });
-
-class BodyTooLarge extends Error {}
 
 /** Validates an agent's `POST /v1/changes` body; returns the reason when it is malformed. */
 function parseProposeChange(body: unknown): ProposeChangeRequest | string {
@@ -147,17 +141,6 @@ function parseProposeChange(body: unknown): ProposeChangeRequest | string {
     ...(summary !== undefined && { summary }),
     ...(risk !== undefined && { risk }),
   };
-}
-
-async function readBody(req: IncomingMessage): Promise<string> {
-  let size = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new BodyTooLarge();
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks).toString("utf8");
 }
 
 interface ResumePlan {
@@ -264,9 +247,9 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
       return sendJson(res, 415, { error: { code: "invalid_change", message: "content-type must be application/json" } });
     }
     try {
-      await readBody(req);
-    } catch {
-      return sendJson(res, 413, { error: { code: "invalid_change", message: "request body too large" } });
+      await readJsonBody(req, SMALL_BODY_BYTES);
+    } catch (err) {
+      return sendJson(res, (err as BodyError).status ?? 400, { error: { code: "invalid_change", message: (err as Error).message } });
     }
     let decided: ChangeDecisionResponse;
     try {
@@ -288,10 +271,9 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
     let body: unknown;
     try {
-      const text = await readBody(req);
-      body = text.trim() === "" ? {} : JSON.parse(text);
-    } catch {
-      return sendJson(res, 400, { error: { code: "invalid_change", message: "request body is not valid JSON" } });
+      body = await readJsonBody(req, SMALL_BODY_BYTES);
+    } catch (err) {
+      return sendJson(res, (err as BodyError).status ?? 400, { error: { code: "invalid_change", message: (err as Error).message } });
     }
     const changeIds = (body as ApprovePendingRequest | null)?.changeIds;
     if (
@@ -320,9 +302,9 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
     let body: unknown;
     try {
-      body = JSON.parse(await readBody(req));
-    } catch {
-      return sendJson(res, 400, { error: { code: "invalid_change", message: "request body is not valid JSON" } });
+      body = await readJsonBody(req, MAX_BODY_BYTES);
+    } catch (err) {
+      return sendJson(res, (err as BodyError).status ?? 400, { error: { code: "invalid_change", message: (err as Error).message } });
     }
     const input = parseProposeChange(body);
     if (typeof input === "string") return sendJson(res, 400, { error: { code: "invalid_change", message: input } });
@@ -343,10 +325,9 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
     let body: unknown;
     try {
-      body = JSON.parse(await readBody(req));
+      body = await readJsonBody(req, MAX_BODY_BYTES);
     } catch (err) {
-      if (err instanceof BodyTooLarge) return sendError(res, 413, { code: "invalid_request", message: "request body too large" });
-      return sendError(res, 400, { code: "invalid_request", message: "request body is not valid JSON" });
+      return sendError(res, (err as BodyError).status ?? 400, { code: "invalid_request", message: (err as Error).message });
     }
     const parsed = parseExecutionRequest(body);
     if (!parsed.ok) return sendError(res, 400, { code: "invalid_request", message: parsed.error });

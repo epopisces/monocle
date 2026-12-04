@@ -8,35 +8,11 @@ import {
   type IndexChangeCounts,
 } from "@monocle/contracts";
 import { InvalidNotePathError, type IndexService } from "@monocle/core";
+import { readJsonBody, SMALL_BODY_BYTES, type BodyError } from "./http.js";
 
 export const INDEX_ROUTE_PREFIX = "/v1/index/";
 
 type Send = (res: ServerResponse, status: number, body: unknown) => void;
-
-const MAX_BODY_BYTES = 64 * 1024;
-
-function readJson(req: IncomingMessage): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
-        reject(new Error("request body too large"));
-        req.destroy();
-      } else chunks.push(chunk);
-    });
-    req.on("end", () => {
-      const text = Buffer.concat(chunks).toString("utf8").trim();
-      try {
-        resolve(text === "" ? {} : JSON.parse(text));
-      } catch {
-        reject(new Error("request body is not valid JSON"));
-      }
-    });
-    req.on("error", reject);
-  });
-}
 
 /** Handles `/v1/index/*` (IMM-61). Without an index service every route answers 404. */
 export async function handleIndexRoute(
@@ -65,9 +41,9 @@ export async function handleIndexRoute(
   }
   let body: unknown;
   try {
-    body = await readJson(req);
+    body = await readJsonBody(req, SMALL_BODY_BYTES);
   } catch (error) {
-    return send(res, 400, { error: (error as Error).message });
+    return send(res, (error as BodyError).status ?? 400, { error: (error as Error).message });
   }
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return send(res, 400, { error: "request body must be a JSON object" });

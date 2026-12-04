@@ -14,14 +14,12 @@ import {
   type ExecutionRequest,
   type NoteValidation,
 } from "@monocle/contracts";
+import { readJsonBody, SMALL_BODY_BYTES, type BodyError } from "./http.js";
 import { createNote, createRetriever, InvalidNotePathError, NoteCreationError, validateNote, type IndexService, type NoteRenderer } from "@monocle/core";
 
 type Send = (res: ServerResponse, status: number, body: unknown) => void;
 
-const MAX_BODY_BYTES = 64 * 1024;
 const SEARCH_LIMIT = 10;
-
-class RequestError extends Error {}
 
 /** Enables `/new-note` (IMM-52). Without it the companion never creates notes. */
 export interface CompanionNotesOptions {
@@ -36,21 +34,6 @@ export interface CompanionNotesOptions {
 }
 
 class NotPermittedError extends Error {}
-
-async function readJson(req: IncomingMessage): Promise<unknown> {
-  let size = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req as AsyncIterable<Buffer>) {
-    size += chunk.length;
-    if (size > MAX_BODY_BYTES) throw new RequestError("request body too large");
-    chunks.push(chunk);
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    throw new RequestError("request body is not valid JSON");
-  }
-}
 
 function renderValidation(v: NoteValidation): string {
   const head = v.valid ? `**${v.path}** is valid.` : `**${v.path}** has problems.`;
@@ -165,9 +148,9 @@ export async function handleCommandRoute(
   }
   let body: unknown;
   try {
-    body = await readJson(req);
+    body = await readJsonBody(req, SMALL_BODY_BYTES);
   } catch (error) {
-    return fail(400, { code: "invalid_request", message: (error as Error).message });
+    return fail((error as BodyError).status ?? 400, { code: "invalid_request", message: (error as Error).message });
   }
   const parsed = parseCommandRequest(body);
   if (!parsed.ok) return fail(400, { code: "invalid_request", message: parsed.error });

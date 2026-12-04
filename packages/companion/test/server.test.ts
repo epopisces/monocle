@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  COMMANDS_PATH,
   CONTRACT_VERSION,
+  executionApprovePendingPath,
   HEALTH_PATH,
   COMPANION_SERVICE_ID,
   INDEX_HEALTH_PATH,
@@ -132,5 +134,20 @@ describe("companion index maintenance routes", () => {
   it("reports 404 for index routes when the companion runs without a vault", async () => {
     running = await startCompanion({ port: 0 });
     expect((await get(new URL(INDEX_HEALTH_PATH, running.url).href)).status).toBe(404);
+  });
+
+  it("answers 413 for oversized and 400 for malformed JSON bodies on every route", async () => {
+    await startWithIndex();
+    await running!.close();
+    running = await startCompanion({ port: 0, index: index!, writes: {} });
+    const base = running.url;
+    const at = (p: string) => new URL(p, base).href;
+    const huge = JSON.stringify({ argument: "x".repeat(200_000) });
+    const json = { "content-type": "application/json" };
+    const routes = [at(COMMANDS_PATH), at(INDEX_RECONCILE_PATH), at(executionApprovePendingPath("exec-1"))];
+    for (const route of routes) {
+      expect([route, (await send("POST", route, huge, json)).status]).toEqual([route, 413]);
+      expect([route, (await send("POST", route, "{not json", json)).status]).toEqual([route, 400]);
+    }
   });
 });
