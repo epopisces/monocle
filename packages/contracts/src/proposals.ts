@@ -187,13 +187,20 @@ export type MutationDecision = "auto-applied" | "approved" | "rejected" | "confl
  * Lightweight managed mutation record (D06 "minimal change history"): one per decision on a change. Not an audit
  * subsystem; Git/filesystem history stays the version history. Hashes are {@link ContentHash}es of the note before
  * and after (null = absent); a rejected/conflicted/failed change has `afterHash` equal to the untouched note.
+ * A user command that writes directly (`/new-note`) is recorded as the user approving its own `create`, with
+ * `command` set and no change set or execution.
  */
 export interface MutationRecord {
   readonly id: string;
   readonly at: string;
+  /** The change decided; for a direct user command, a fresh ID for that one write. */
   readonly changeId: string;
-  readonly changeSetId: string;
-  readonly executionId: string;
+  /** Absent for direct user commands. */
+  readonly changeSetId?: string;
+  /** Absent for direct user commands. */
+  readonly executionId?: string;
+  /** The deterministic command that wrote directly, e.g. `new-note`. */
+  readonly command?: string;
   readonly conversationId?: string;
   readonly actor: MutationActor;
   readonly decision: MutationDecision;

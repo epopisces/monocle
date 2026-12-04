@@ -15,7 +15,21 @@ import {
   type NoteValidation,
 } from "@monocle/contracts";
 import { readJsonBody, SMALL_BODY_BYTES, type BodyError } from "./http.js";
-import { createNote, createRetriever, InvalidNotePathError, NoteCreationError, validateNote, type IndexService, type NoteRenderer } from "@monocle/core";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  contentHash,
+  createNote,
+  createRetriever,
+  InvalidNotePathError,
+  NoteCreationError,
+  validateNote,
+  vaultGitRef,
+  type IndexService,
+  type MutationLog,
+  type NoteRenderer,
+} from "@monocle/core";
 
 type Send = (res: ServerResponse, status: number, body: unknown) => void;
 
@@ -42,7 +56,14 @@ function renderValidation(v: NoteValidation): string {
   return `${head}\n\n${lines.join("\n")}`;
 }
 
-type Runner = (index: IndexService, argument: string, request: CommandRequest, notes: CompanionNotesOptions | undefined) => Promise<CommandResult>;
+/** What the deterministic commands may use besides the index. */
+export interface CommandRouteContext {
+  readonly notes: CompanionNotesOptions | undefined;
+  /** Every vault write is recorded here (D06), including the user's own `/new-note`. */
+  readonly mutations: MutationLog;
+}
+
+type Runner = (index: IndexService, argument: string, request: CommandRequest, context: CommandRouteContext) => Promise<CommandResult>;
 
 /** Deterministic command implementations. Each runs inside Monocle; none starts Cravat. Only `new-note` writes. */
 const RUNNERS: Record<string, Runner> = {
@@ -75,7 +96,7 @@ const RUNNERS: Record<string, Runner> = {
         : hits.map((h) => `- [[${h.path}|${h.title}]]${h.snippet ? ` — ${h.snippet.replace(/\s+/g, " ")}` : ""}`).join("\n");
     return { command: "search", title: `Search: ${argument}`, markdown, data: { query: argument, hits, semantic: result.semantic } };
   },
-  async "new-note"(index, argument, _request, notes) {
+  async "new-note"(index, argument, _request, { notes, mutations }) {
     if (!notes) {
       throw new NotPermittedError("Note creation is not enabled; start the companion with --note-template <template name>");
     }
@@ -85,6 +106,21 @@ const RUNNERS: Record<string, Runner> = {
       { reconcile: () => void index.reconcile(), ...(notes.renderer && { renderer: notes.renderer }) },
     );
     index.reindexNote(created.path);
+    const vaultRoot = index.noteIndex.vaultRoot;
+    mutations.append({
+      at: new Date().toISOString(),
+      changeId: randomUUID(),
+      command: "new-note",
+      actor: "user",
+      decision: "approved",
+      operation: "create",
+      path: created.path,
+      noteId: created.id,
+      beforeHash: null,
+      afterHash: contentHash(readFileSync(join(vaultRoot, created.path), "utf8")),
+      ...vaultGitRef(vaultRoot),
+    });
+    await mutations.flush();
     const data: CreatedNoteData = { path: created.path, id: created.id, template: notes.template, validation: created.validation };
     const warnings = created.validation.issues.map((i) => `\n- **${i.severity}** (${i.code}): ${i.message}`).join("");
     const markdown = `Created [[${created.path}|${argument}]] at \`${created.path}\` with ${created.idField} \`${created.id}\`.${warnings ? `\n${warnings}` : ""}`;
@@ -135,7 +171,7 @@ export function planAgenticCommand(request: ExecutionRequest, vaultConfigured: b
 /** `POST /v1/commands` (IMM-51): runs a deterministic registry command without Cravat. */
 export async function handleCommandRoute(
   index: IndexService | undefined,
-  notes: CompanionNotesOptions | undefined,
+  context: CommandRouteContext,
   req: IncomingMessage,
   res: ServerResponse,
   send: Send,
@@ -164,7 +200,7 @@ export async function handleCommandRoute(
   const missing = missingContext(def, available);
   if (missing.length > 0) return fail(400, { code: "missing_context", message: missing.join("; "), missing });
   try {
-    return send(res, 200, await RUNNERS[def.id]!(index!, resolveCommandArgument(def, available), request, notes));
+    return send(res, 200, await RUNNERS[def.id]!(index!, resolveCommandArgument(def, available), request, context));
   } catch (error) {
     if (error instanceof InvalidNotePathError) return fail(400, { code: "invalid_request", message: error.message });
     if (error instanceof NotPermittedError) return fail(403, { code: "not_permitted", message: error.message });

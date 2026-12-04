@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { COMMANDS_PATH, CONVERSATIONS_PATH, conversationPath, EXECUTIONS_PATH } from "@monocle/contracts";
 import { startCompanion, type CompanionNotesOptions, type RunningCompanion } from "@monocle/companion";
-import { openIndexService, type IndexService } from "@monocle/core";
+import { contentHash, openIndexService, type IndexService } from "@monocle/core";
 import type { ProviderAdapter } from "@monocle/cravat";
 
 let work: string | undefined;
@@ -175,6 +175,26 @@ describe("/new-note", () => {
     expect(readFileSync(join(index!.noteIndex.vaultRoot, "inbox", "Meeting Notes.md"), "utf8")).toContain('id: "fx-0004"');
     expect(index!.noteIndex.listNotes().some((n) => n.id === "fx-0004")).toBe(true);
     expect(providerRuns).toBe(0);
+  });
+
+  it("records the user's note creation in the managed mutation history", async () => {
+    await start(true, notes);
+    await command({ command: "new-note", argument: "Meeting Notes" });
+    const written = readFileSync(join(index!.noteIndex.vaultRoot, "inbox", "Meeting Notes.md"), "utf8");
+
+    expect(running!.mutations.list({ path: "inbox/Meeting Notes.md" })).toEqual([
+      expect.objectContaining({
+        actor: "user",
+        decision: "approved",
+        operation: "create",
+        command: "new-note",
+        noteId: "fx-0004",
+        beforeHash: null,
+        afterHash: contentHash(written),
+      }),
+    ]);
+    await command({ command: "new-note", argument: "meeting notes" });
+    expect(running!.mutations.list()).toHaveLength(1);
   });
 
   it("never overwrites an existing note and says why", async () => {

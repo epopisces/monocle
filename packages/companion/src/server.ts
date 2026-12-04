@@ -459,7 +459,7 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
     if (path.startsWith(INDEX_ROUTE_PREFIX)) return void handleIndexRoute(options.index, req, res, path, sendJson);
     if (path === COMMANDS_PATH) {
-      handleCommandRoute(options.index, options.notes, req, res, sendJson).catch((err: unknown) => {
+      handleCommandRoute(options.index, { notes: options.notes, mutations }, req, res, sendJson).catch((err: unknown) => {
         if (!res.headersSent) sendError(res, 500, { code: "provider_error", message: String(err) });
         else res.destroy();
       });

@@ -354,13 +354,13 @@ export class ChangeApplier {
       beforeHash,
       afterHash,
       ...(reasons.length > 0 && { reasons }),
-      ...gitHead(this.options.index.vaultRoot),
+      ...vaultGitRef(this.options.index.vaultRoot),
     });
   }
 }
 
 /** Commit the vault's Git `HEAD` points at, when the vault root is a plain Git work tree; best effort. */
-function gitHead(vaultRoot: string): { gitRef?: string } {
+export function vaultGitRef(vaultRoot: string): { gitRef?: string } {
   try {
     const head = readFileSync(join(vaultRoot, ".git", "HEAD"), "utf8").trim();
     const ref = /^ref: (refs\/\S+)$/.exec(head)?.[1];
