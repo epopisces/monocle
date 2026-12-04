@@ -8,12 +8,15 @@ import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   conversationPath,
+  EXECUTION_TOKEN_HEADER,
   EXECUTIONS_PATH,
+  VAULT_SEARCH_PATH,
   type Conversation,
   type ExecutionEvent,
   type ExecutionRequest,
 } from "@monocle/contracts";
 import { startCompanion, type RunningCompanion } from "@monocle/companion";
+import { openIndexService } from "@monocle/core";
 import { CopilotCliAdapter, type ExecutionToolset, type ProviderAdapter } from "@monocle/cravat";
 
 const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
@@ -171,6 +174,37 @@ describe("execution context", () => {
     expect(adapter.calls[0]!.request.prompt).toContain("hello");
     expect(adapter.calls[0]!.tools).toBeUndefined();
   });
+
+  it("answers the agent's note search from the companion's ranked index, still without excluded notes", async () => {
+    const index = openIndexService({ vaultRoot: vault, stateDir: join(work, "search-state"), excludeFolders: ["templates"] });
+    try {
+      running = await startCompanion({
+        port: 0,
+        adapter: new CopilotCliAdapter({ command: process.execPath, args: [fakeCli], env: { FAKE_COPILOT_MODE: "stream" } }),
+        vault: { root: vault, exclude: ["templates"] },
+        index,
+      });
+      const { events } = await execute({
+        prompt: '[tool:monocle_vault-search_notes {"query":"lantern"}]',
+        context: { exclude: ["work/Duplicate Id Note.md"] },
+      });
+      const hits = [...completedText(events).matchAll(/^(?:\[monocle_vault-search_notes\] )?(\S[^\n]*\.md)$/gm)].map((m) => m[1]);
+      // The index ranks the note about Lantern first; a scan of the files in path order would list Ada first.
+      expect(hits).toEqual(["projects/Project Lantern.md", "people/Ada Example.md", "work/2026-01 Adopt Fixture Vaults.md"]);
+
+      // Only a running execution's tools may search this way: not web pages, not even the plugin's credential.
+      const direct = await fetch(new URL(VAULT_SEARCH_PATH, running.url), {
+        method: "POST",
+        headers: { "content-type": "application/json", [EXECUTION_TOKEN_HEADER]: "stale-or-guessed" },
+        body: JSON.stringify({ query: "lantern" }),
+      });
+      expect(direct.status).toBe(401);
+    } finally {
+      await running?.close();
+      running = undefined;
+      index.close();
+    }
+  }, 30_000);
 
   it("lets the agent read another allowed note through the Copilot adapter, but not escape, excluded notes or write", async () => {
     const before = vaultHashes(vault);

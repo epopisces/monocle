@@ -1,4 +1,7 @@
-import { VaultAccessError, type VaultReader } from "./vault-reader.js";
+import { VaultAccessError, type NoteSearchHit, type VaultReader } from "./vault-reader.js";
+
+/** Ranked search backing `search_notes`, e.g. the companion's index; best hit first. */
+export type VaultSearch = (query: string, limit: number) => Promise<readonly NoteSearchHit[]>;
 
 /** MCP tool names exposed by the vault server. All are read-only; the server has no write tools at all. */
 export const VAULT_TOOL_NAMES = ["read_note", "list_notes", "search_notes"] as const;
@@ -35,7 +38,7 @@ export const VAULT_TOOLS: readonly VaultToolDefinition[] = [
   },
   {
     name: "search_notes",
-    description: "Find notes whose path or text contains all of the given words (case-insensitive). Returns paths and snippets.",
+    description: "Search the notes in the user's Obsidian vault, best match first. Returns paths and snippets.",
     inputSchema: {
       type: "object",
       properties: { query: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: SEARCH_LIMIT_MAX } },
@@ -56,8 +59,17 @@ function str(args: Record<string, unknown>, key: string, required: boolean): str
   return v;
 }
 
-/** Runs one vault tool. Refusals and bad arguments become `isError` results, never exceptions. */
-export function callVaultTool(reader: VaultReader, name: string, args: Record<string, unknown> = {}): VaultToolResult {
+/**
+ * Runs one vault tool. Refusals and bad arguments become `isError` results, never exceptions. With `search`,
+ * `search_notes` is ranked by it, keeping only notes `reader` may read; without it (or if it fails), every note
+ * containing all the words is listed in path order.
+ */
+export async function callVaultTool(
+  reader: VaultReader,
+  name: string,
+  args: Record<string, unknown> = {},
+  search?: VaultSearch,
+): Promise<VaultToolResult> {
   try {
     switch (name) {
       case "read_note": {
@@ -72,7 +84,8 @@ export function callVaultTool(reader: VaultReader, name: string, args: Record<st
       }
       case "search_notes": {
         const limit = typeof args.limit === "number" ? Math.min(Math.max(1, Math.floor(args.limit)), SEARCH_LIMIT_MAX) : 20;
-        const hits = reader.searchNotes(str(args, "query", true)!, limit);
+        const query = str(args, "query", true)!;
+        const hits = (search && (await rankedHits(reader, search, query, limit))) || reader.searchNotes(query, limit);
         return ok(hits.length === 0 ? "No matching notes." : hits.map((h) => `${h.path}\n  ${h.snippet}`).join("\n"));
       }
       default:
@@ -82,4 +95,24 @@ export function callVaultTool(reader: VaultReader, name: string, args: Record<st
     if (err instanceof VaultAccessError) return fail(err.message);
     return fail(`vault tool failed: ${(err as Error).message}`);
   }
+}
+
+async function rankedHits(reader: VaultReader, search: VaultSearch, query: string, limit: number): Promise<NoteSearchHit[] | undefined> {
+  let ranked: readonly NoteSearchHit[];
+  try {
+    // Over-fetch: per-request exclusions are applied here, after ranking.
+    ranked = await search(query, Math.min(limit * 2 + 10, 100));
+  } catch {
+    return undefined;
+  }
+  const readable: NoteSearchHit[] = [];
+  for (const hit of ranked) {
+    try {
+      readable.push({ path: reader.resolveNote(hit.path), snippet: hit.snippet });
+    } catch {
+      continue;
+    }
+    if (readable.length >= limit) break;
+  }
+  return readable;
 }

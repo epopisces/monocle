@@ -118,6 +118,22 @@ export const CHANGES_PATH = "/v1/changes";
 /** Header carrying the per-execution secret the companion gives the agent's change toolset. */
 export const EXECUTION_TOKEN_HEADER = "x-monocle-execution-token";
 
+/**
+ * `POST` here (agent toolset only, with {@link EXECUTION_TOKEN_HEADER}): ranked note search over the companion's
+ * index (FTS5, fused with semantic results when enabled), for the agent's `search_notes` tool.
+ */
+export const VAULT_SEARCH_PATH = "/v1/vault/search";
+
+export interface VaultSearchRequest {
+  readonly query: string;
+  readonly limit?: number;
+}
+
+export interface VaultSearchResponse {
+  /** Best first; never notes the companion excludes. */
+  readonly hits: readonly { readonly path: string; readonly snippet: string }[];
+}
+
 export function changePath(changeId: string): string {
   return `${CHANGES_PATH}/${encodeURIComponent(changeId)}`;
 }

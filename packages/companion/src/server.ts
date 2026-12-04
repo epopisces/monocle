@@ -10,6 +10,8 @@ import {
   CHANGE_SETS_PATH,
   CHANGES_PATH,
   COMMANDS_PATH,
+  VAULT_SEARCH_PATH,
+  type VaultSearchResponse,
   COMPANION_SERVICE_ID,
   CONVERSATIONS_PATH,
   CONTRACT_VERSION,
@@ -46,8 +48,11 @@ import {
   EXECUTION_TOKEN_ENV,
   MutationLog,
   ProposalStore,
+  VAULT_MCP_SERVER_NAME,
+  VaultExclusions,
   approvePendingChanges,
   conversationTitle,
+  createRetriever,
   type IndexService,
   type WritePolicy,
 } from "@monocle/core";
@@ -244,6 +249,41 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     };
   }
 
+  /** Lets the vault tools rank `search_notes` with the companion's index (FTS5 + semantic) instead of scanning files. */
+  function indexedSearch(server: ExecutionToolset["mcpServers"][number], token: string): ExecutionToolset["mcpServers"][number] {
+    return { ...server, args: [...server.args, `--companion=${baseUrl}`], env: { ...server.env, [EXECUTION_TOKEN_ENV]: token } };
+  }
+
+  /** `POST /v1/vault/search`, for a running execution's vault tools only. */
+  async function searchVault(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const token = req.headers[EXECUTION_TOKEN_HEADER];
+    if (typeof token !== "string" || !executionTokens.has(token)) {
+      req.resume();
+      return sendJson(res, 401, { error: { code: "not_permitted", message: "search needs a running execution's token" } });
+    }
+    if (!options.index) {
+      req.resume();
+      return sendJson(res, 404, { error: { code: "not_found", message: "no index is configured" } });
+    }
+    let body: unknown;
+    try {
+      body = await readJsonBody(req, SMALL_BODY_BYTES);
+    } catch (err) {
+      return sendJson(res, (err as BodyError).status ?? 400, { error: { code: "invalid_request", message: (err as Error).message } });
+    }
+    const { query, limit } = (body ?? {}) as { query?: unknown; limit?: unknown };
+    if (typeof query !== "string" || !query.trim()) {
+      return sendJson(res, 400, { error: { code: "invalid_request", message: "query must be a non-empty string" } });
+    }
+    const max = typeof limit === "number" && Number.isInteger(limit) ? Math.min(Math.max(limit, 1), 100) : 20;
+    const exclusions = new VaultExclusions(options.vault?.exclude ?? []);
+    const result = await createRetriever({ noteIndex: options.index.noteIndex, semantic: options.index.semantic }).search(query, { limit: max });
+    const hits = result.hits
+      .filter((h) => !exclusions.has(h.path))
+      .map((h) => ({ path: h.path, snippet: (h.snippet ?? h.passages[0]?.text ?? "").replace(/\s+/g, " ").trim() }));
+    sendJson(res, 200, { hits } satisfies VaultSearchResponse);
+  }
+
   /** Replies only once the decision is on disk; an unpersisted decision would be undone by a restart. */
   async function sendPersisted(res: ServerResponse, body: unknown): Promise<void> {
     try {
@@ -371,9 +411,19 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     }
 
     const plan = planResume(conversation, cravat.providerId);
-    const token = changes ? randomBytes(32).toString("base64url") : undefined;
+    // The token lets this execution's tools (and only them) propose changes and search the index.
+    const token = changes || (options.index && prepared.tools) ? randomBytes(32).toString("base64url") : undefined;
     const tools: ExecutionToolset | undefined =
-      token !== undefined ? { mcpServers: [...(prepared.tools?.mcpServers ?? []), changeToolset(token)] } : prepared.tools;
+      token !== undefined && prepared.tools !== undefined
+        ? {
+            mcpServers: [
+              ...prepared.tools.mcpServers.map((s) => (s.name === VAULT_MCP_SERVER_NAME && options.index ? indexedSearch(s, token) : s)),
+              ...(changes ? [changeToolset(token)] : []),
+            ],
+          }
+        : token !== undefined && changes
+          ? { mcpServers: [changeToolset(token)] }
+          : prepared.tools;
     const execution = cravat.start(prepared.request, {
       ...(plan.resumeId !== undefined && { resumeProviderSessionId: plan.resumeId }),
       ...(tools && { tools }),
@@ -448,10 +498,16 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
     const path = url.pathname;
     if (req.method === "GET" && path === HEALTH_PATH) return sendJson(res, 200, health);
     // The agent's proposals carry their execution token instead: the agent must never hold the user's credential.
-    const agentProposal = req.method === "POST" && path === CHANGES_PATH;
-    if (!agentProposal && !hasBearer(req.headers[AUTHORIZATION_HEADER], authToken)) {
+    const agentCall = req.method === "POST" && (path === CHANGES_PATH || path === VAULT_SEARCH_PATH);
+    if (!agentCall && !hasBearer(req.headers[AUTHORIZATION_HEADER], authToken)) {
       req.resume();
       return sendJson(res, 401, { error: { code: "unauthorized", message: "missing or wrong companion token" } });
+    }
+    if (req.method === "POST" && path === VAULT_SEARCH_PATH) {
+      return void searchVault(req, res).catch((err: unknown) => {
+        if (!res.headersSent) sendJson(res, 500, { error: { code: "search_failed", message: String(err) } });
+        else res.destroy();
+      });
     }
     if (req.method === "GET" && path === AUTH_CHECK_PATH) {
       res.writeHead(204, { "cache-control": "no-store" });
