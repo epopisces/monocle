@@ -62,8 +62,8 @@ Requires: 11 Review session changes in native Obsidian diff view.
   - The review view's **Approve all pending (N)** button shows a sticky Notice with the counts and every change that was not applied, with its reasons.
 - **Tests:**
   - `packages/monocle-core/test/bulk-approval.test.ts` (4 tests): scoping to the execution, partial results, skipping rebased and late changes, a policy refusal leaving the change pending, and an empty execution.
-  - `test/plugin-companion-review.integration.test.ts` (+2 tests): against a real companion, applied, conflicted and skipped outcomes, the other execution untouched, the summary text, and 403 when writes are off.
+  - `test/plugin-companion-review.integration.test.ts` (+2 tests): against a real companion, applied and skipped outcomes (stale modify superseded, with a pending successor; late proposal), the other execution untouched, the summary text, and 403 when writes are off.
 - **Checks:**
-  - `npm ci && npm run check` passed 286/286.
+  - `npm ci && npm run check` passed 287/287 (after merging origin/refactor 864bdf8 with IMM-57; a stale modify is now `superseded` by IMM-57 and approve-all reports it as `skipped`, as it does an `unresolved_conflict` refusal; the rebased successor stays pending).
   - `npm run smoke:obsidian` passed 80/80 (fake CLI, Obsidian 1.8.9). A new IMM-56 section has a second execution propose two notes, one of which already exists on disk. Approve all then reports 1 applied and 1 conflicted, never overwrites the existing note, disables the button, and leaves the IMM-55 execution's counts unchanged.
 - **Not done (non-goals or later):** vault-wide approve-all; a palette command; a "bulk" marker on mutation records.
