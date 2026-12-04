@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { scanVault } from "../note-index/scan.js";
 
@@ -104,8 +104,16 @@ export class VaultReader {
   }
 
   readNote(path: string): NoteContent {
-    const rel = this.resolveNote(path);
-    const raw = readFileSync(join(this.realRoot, rel), "utf8");
+    const { canonical: rel, real } = this.resolve(path);
+    // Reads the file that was checked, not a re-joined path whose links could have changed since.
+    const fd = openSync(real, "r");
+    let raw: string;
+    try {
+      if (!fstatSync(fd).isFile()) throw new VaultAccessError(`not a note file: ${path}`);
+      raw = readFileSync(fd, "utf8");
+    } finally {
+      closeSync(fd);
+    }
     const truncated = raw.length > MAX_NOTE_READ_LENGTH;
     return { path: rel, content: truncated ? raw.slice(0, MAX_NOTE_READ_LENGTH) : raw, truncated };
   }
@@ -142,6 +150,10 @@ export class VaultReader {
 
   /** Returns the canonical vault-relative path of a readable note, or throws {@link VaultAccessError}. */
   resolveNote(path: string): string {
+    return this.resolve(path).canonical;
+  }
+
+  private resolve(path: string): { canonical: string; real: string } {
     const rel = checkVaultRelativePath(path);
     if (!rel.toLowerCase().endsWith(".md")) throw new VaultAccessError(`only Markdown notes (.md) can be read: ${path}`);
     if (this.isExcluded(rel)) throw new VaultAccessError(`note is excluded from this request: ${path}`);
@@ -156,6 +168,6 @@ export class VaultReader {
     const canonical = checkVaultRelativePath(inside.split(sep).join("/"));
     if (this.isExcluded(canonical)) throw new VaultAccessError(`note is excluded from this request: ${path}`);
     if (!statSync(real).isFile()) throw new VaultAccessError(`not a note file: ${path}`);
-    return canonical;
+    return { canonical, real };
   }
 }
