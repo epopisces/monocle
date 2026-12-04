@@ -17,6 +17,7 @@ export interface SettingsFlags {
   vault?: string;
   "state-dir"?: string;
   exclude?: string[];
+  "include-templates"?: boolean;
   "semantic-config"?: string;
   "note-template"?: string;
   "note-folder"?: string;
@@ -36,6 +37,8 @@ export interface CompanionSettings {
   vault?: string;
   stateDir?: string;
   exclude: string[];
+  /** Index and expose the Obsidian templates folder too; by default it is excluded like `exclude`. */
+  includeTemplates?: true;
   semantic?: SemanticConfig;
   notes?: { template: string; folder?: string; fields: Record<string, string>; renderer?: string; rendererArgs: string[] };
   writes?: { reviewAll: boolean; sensitive: string[] };
@@ -57,6 +60,7 @@ interface HostConfig {
   vault?: string;
   stateDir?: string;
   exclude?: string[];
+  includeTemplates?: boolean;
   semantic?: SemanticConfig;
   notes?: { template?: string; folder?: string; fields?: Record<string, string>; renderer?: string; rendererArgs?: string[] };
   writes?: { enabled?: boolean; reviewAll?: boolean; sensitive?: string[] };
@@ -90,6 +94,7 @@ const HOST_LOCAL = new Set([
   "dataDir",
   "vault",
   "stateDir",
+  "includeTemplates",
   "semantic",
   "portableSettings",
   "notes.renderer",
@@ -204,6 +209,7 @@ export function resolveCompanionSettings(input: ResolveSettingsInput): Companion
     ...(vault && { vault }),
     ...(stateDir && { stateDir }),
     exclude: union(portable.exclude, host.exclude, flags.exclude),
+    ...((flags["include-templates"] ?? host.includeTemplates) === true && { includeTemplates: true as const }),
     ...(semantic && { semantic }),
     ...(template && {
       notes: {

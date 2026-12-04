@@ -52,6 +52,10 @@ Settings resolve in this order, highest first:
 
 `exclude` and `sensitive` lists are **unioned** across all sources, so a host can add exclusions but never remove one.
 
+The vault's Obsidian templates folder (from `.obsidian/templates.json`, else `templates`) is always excluded: template
+notes are not indexed, not readable by the agent and never written by it. `/new-note` still reads its template from
+there. To index templates anyway, set `includeTemplates: true` in the host config or pass `--include-templates`.
+
 ### Host-local config (never in the vault)
 
 The file is `--config <file>` or `MONOCLE_CONFIG`, or else `config.json` in the data directory when that file exists.
@@ -81,6 +85,7 @@ The following settings are host-only. Writes are opt-in per host.
 | `host` / `port` | Loopback addresses only |
 | `dataDir` | Conversations, proposals, `mutations.jsonl` and `companion-token` |
 | `vault` | Path to the vault |
+| `includeTemplates` | Index and expose the templates folder (excluded by default) |
 | `stateDir` | Derived SQLite and semantic indexes; default `<dataDir>/state/<vault hash>`, so all machine-local Monocle state is in one place to back up or wipe. Older builds used `~/.monocle/state/<vault hash>`: the companion logs a hint if that exists, and it can be deleted (the index rebuilds) |
 | `semantic` | Includes any `apiKey` |
 | `notes.renderer` / `notes.rendererArgs` | External note renderer |
@@ -95,7 +100,7 @@ settings:
 
 ```json
 {
-  "exclude": ["Private", "templates"],
+  "exclude": ["Private"],
   "writes": { "reviewAll": false, "sensitive": ["People"] },
   "notes": { "template": "Default", "folder": "Inbox", "fields": { "status": "draft" } }
 }

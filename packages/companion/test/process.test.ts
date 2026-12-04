@@ -144,17 +144,22 @@ describe("companion process with a vault", () => {
     }
   }, 30_000);
 
-  it("indexes the vault given on the command line and serves its health", async () => {
+  it("indexes the vault given on the command line, leaving out its Obsidian templates, and serves its health", async () => {
     const work = mkdtempSync(join(tmpdir(), "monocle-companion-vault-"));
     try {
       const vault = join(work, "vault");
       cpSync(join(repoRoot, "fixtures", "vault"), vault, { recursive: true });
-      const launched = await launch(0, ["--vault", vault, "--state-dir", join(work, "state"), "--exclude", "templates"]);
+      const launched = await launch(0, ["--vault", vault, "--state-dir", join(work, "state")]);
       const { child } = launched;
       const body = (await getAuthed(launched, INDEX_HEALTH_PATH)) as { level: string; lexical: { notes: number } };
       expect(body).toMatchObject({ level: "healthy", lexical: { notes: 7 } });
       child.kill();
       await exited(child);
+
+      const opted = await launch(0, ["--vault", vault, "--state-dir", join(work, "state-with-templates"), "--include-templates"]);
+      expect(await getAuthed(opted, INDEX_HEALTH_PATH)).toMatchObject({ lexical: { notes: 8 } });
+      opted.child.kill();
+      await exited(opted.child);
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

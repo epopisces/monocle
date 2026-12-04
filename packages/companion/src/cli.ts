@@ -9,8 +9,8 @@
  * %LOCALAPPDATA%\Monocle, ~/Library/Application Support/Monocle or $XDG_STATE_HOME/monocle);
  * --vault <dir> (or MONOCLE_VAULT) enables the derived indexes and lets the agent read that vault through
  * read-only tools, with --state-dir <dir> (host-local, default <data dir>/state/<vault hash>), repeatable
- * --exclude <vault-relative folder or note> (not indexed, never sent to or readable by the agent), and
- * --semantic-config <json file>.
+ * --exclude <vault-relative folder or note> (not indexed, never sent to or readable by the agent; the vault's Obsidian
+ * templates folder is always added unless --include-templates), and --semantic-config <json file>.
  * --note-template <name> enables /new-note (a template in the vault's Obsidian templates folder), with optional
  * --note-folder <vault-relative folder>, repeatable --note-field <key=value>, and --note-renderer <executable> plus
  * repeatable --note-renderer-arg <arg> to render through an external script (e.g. Curator's create-obsidian-note).
@@ -26,6 +26,7 @@ import { parseArgs } from "node:util";
 import {
   commandNoteRenderer,
   createSemanticIndexFromConfig,
+  obsidianTemplatesFolder,
   openIndexService,
   type IndexService,
 } from "@monocle/core";
@@ -43,6 +44,7 @@ const { values } = parseArgs({
     vault: { type: "string" },
     "state-dir": { type: "string" },
     exclude: { type: "string", multiple: true },
+    "include-templates": { type: "boolean" },
     "semantic-config": { type: "string" },
     "note-template": { type: "string" },
     "note-folder": { type: "string" },
@@ -67,6 +69,11 @@ try {
   process.exit(2);
 }
 const dataDir = resolve(settings.dataDir ?? defaultData);
+// Template notes hold placeholders and shared IDs: kept out of the index, the agent's reads and its writes (F12).
+const exclude =
+  settings.vault && !settings.includeTemplates
+    ? [...new Set([...settings.exclude, obsidianTemplatesFolder(resolve(settings.vault))])]
+    : settings.exclude;
 
 function noteOptions(): CompanionNotesOptions | undefined {
   const n = settings.notes;
@@ -95,7 +102,7 @@ function openIndex(vaultRoot: string, stateDir: string): IndexService {
   return openIndexService({
     vaultRoot,
     stateDir,
-    ...(settings.exclude.length > 0 && { excludeFolders: settings.exclude }),
+    ...(exclude.length > 0 && { excludeFolders: exclude }),
     semantic: (deps) => createSemanticIndexFromConfig(settings.semantic, deps),
   });
 }
@@ -109,12 +116,12 @@ try {
     ...(settings.host && { host: settings.host }),
     ...(settings.port !== undefined && { port: settings.port }),
     ...(index && { index }),
-    ...(vault && { vault: { root: resolve(vault), exclude: settings.exclude } }),
+    ...(vault && { vault: { root: resolve(vault), exclude } }),
     ...(notes && { notes }),
     ...(settings.writes && {
       writes: {
         autoApply: !settings.writes.reviewAll,
-        exclude: settings.exclude,
+        exclude,
         sensitive: settings.writes.sensitive,
       },
     }),
