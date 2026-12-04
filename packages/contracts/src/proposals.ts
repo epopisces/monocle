@@ -194,6 +194,50 @@ export interface MutationRecord {
   readonly gitRef?: string;
 }
 
+// --- Approve all pending of one execution (IMM-56) -----------------------------------------------------------
+
+/**
+ * `POST` (JSON {@link ApprovePendingRequest}) approves the pending changes of exactly one execution, each through
+ * the guarded apply: {@link ApprovePendingResponse}. Changes of other executions are never touched.
+ */
+export function executionApprovePendingPath(executionId: string): string {
+  return `/v1/executions/${encodeURIComponent(executionId)}/approve-pending`;
+}
+
+export interface ApprovePendingRequest {
+  /**
+   * The pending changes the user was shown. Pending changes not listed (proposed after the review started) are
+   * skipped. Omitted: every pending change of the execution as it is now.
+   */
+  readonly changeIds?: readonly string[];
+}
+
+/**
+ * - `applied`: written through the guarded apply;
+ * - `skipped`: left `pending` for individual review (rebased proposal, or not in the reviewed snapshot) or
+ *   already decided;
+ * - `conflicted` / `failed`: the guarded apply refused it; `reasons` say why. A change the write policy refuses
+ *   stays `pending` (`failed` here, with the error).
+ */
+export type BulkApprovalOutcome = "applied" | "skipped" | "conflicted" | "failed";
+
+export interface BulkApprovalItem {
+  readonly changeId: string;
+  readonly path: string;
+  readonly operation: ChangeOperation;
+  readonly outcome: BulkApprovalOutcome;
+  readonly reasons: readonly string[];
+}
+
+/** Body of `POST {@link executionApprovePendingPath}`; `results` in change-set order. */
+export interface ApprovePendingResponse {
+  readonly executionId: string;
+  /** `null` when the execution proposed nothing. */
+  readonly changeSetId: string | null;
+  readonly results: readonly BulkApprovalItem[];
+  readonly counts: Readonly<Record<BulkApprovalOutcome, number>>;
+}
+
 /** Vault-relative, `/`-separated `.md` path without drive, root, empty, `.` or `..` segments. */
 export function isPortableNotePath(path: string): boolean {
   if (!path.toLowerCase().endsWith(".md") || /^[a-zA-Z]:|\\|^\//.test(path)) return false;

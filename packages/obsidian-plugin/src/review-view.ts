@@ -3,7 +3,13 @@ import { EditorState, type Extension } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { MergeView, goToNextChunk, goToPreviousChunk, unifiedMergeView } from "@codemirror/merge";
 import type { ChangeProposal } from "@monocle/contracts";
-import { ChangeReviewClient, ReviewSession, type ReviewDecision } from "./review-session.js";
+import {
+  ChangeReviewClient,
+  ReviewSession,
+  describeBulkApproval,
+  type BulkApprovalResult,
+  type ReviewDecision,
+} from "./review-session.js";
 import type { FetchLike } from "./execution-client.js";
 
 export const REVIEW_VIEW_TYPE = "monocle-review";
@@ -176,6 +182,7 @@ export class MonocleReviewView extends ItemView {
     const decidable = change.status === "pending";
     button("Accept", "mod-cta monocle-review-accept", () => void this.decide("accept"), !decidable);
     button("Reject", "mod-warning monocle-review-reject", () => void this.decide("reject"), !decidable);
+    button(`Approve all pending (${pending})`, "monocle-review-approve-all", () => void this.approveAll(), pending === 0);
     button("Refresh", "monocle-review-refresh", () => void session.reload().then(() => this.render()));
 
     const { before, after } = session.documents();
@@ -216,6 +223,25 @@ export class MonocleReviewView extends ItemView {
     }
     new Notice(describeDecision(path, decision));
     if (decision.ok && (decision.outcome === "applied" || decision.outcome === "rejected")) this.advanceToPending();
+    this.render();
+  }
+
+  /** Approves the pending changes of this execution only (IMM-56); the Notice lists every change not applied. */
+  private async approveAll(): Promise<void> {
+    const session = this.session;
+    if (!session || this.busy) return;
+    this.busy = true;
+    this.render();
+    let result: BulkApprovalResult;
+    try {
+      result = await session.approveAllPending();
+    } catch (err) {
+      result = { ok: false, status: 0, code: "unreachable", message: String(err) };
+    } finally {
+      this.busy = false;
+    }
+    new Notice(describeBulkApproval(result), 0);
+    if (session.current.status !== "pending") this.advanceToPending();
     this.render();
   }
 

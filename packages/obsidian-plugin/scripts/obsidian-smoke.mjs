@@ -1,5 +1,5 @@
 // Isolated Obsidian smoke test (IMM-46 connection, IMM-47 execution stream/cancel, IMM-48 note context
-// and read-only vault tools, IMM-49 execution settings, IMM-50 conversations, IMM-51 command routing, IMM-52 note creation, IMM-55 change review, IMM-61 index health). Uses a temp copy of the fixture vault, a temp Electron user-data dir and a
+// and read-only vault tools, IMM-49 execution settings, IMM-50 conversations, IMM-51 command routing, IMM-52 note creation, IMM-55 change review, IMM-56 approve all pending, IMM-61 index health). Uses a temp copy of the fixture vault, a temp Electron user-data dir and a
 // temp companion data dir, so the user's Obsidian configuration, vaults and conversations are never touched. The
 // companion runs Cravat against a fake Copilot CLI unless MONOCLE_SMOKE_LIVE=1 (uses the installed, signed-in
 // Copilot CLI; costs three premium requests; skips the cancel checks).
@@ -382,6 +382,45 @@ try {
     await evaluate("app.commands.executeCommandById('monocle:review-changes')");
     await until(evaluate, `(${position}).includes('0 pending')`, true);
     check("palette reopens the current execution's review", true);
+
+    // IMM-56: "Approve all pending" applies only this execution's pending changes through the guarded apply and
+    // reports per-change outcomes; the IMM-55 execution's decisions are left as they were.
+    const bulkNote = (id, title) => `---\nid: ${id}\ntype: capture\ntitle: ${title}\n---\n# ${title}\n`;
+    await submit(
+      `Propose two notes. ${propose({ operation: "create", path: "inbox/Bulk One.md", content: bulkNote("fx-0101", "Bulk One") })} ${propose({
+        operation: "create",
+        path: "inbox/Bulk Two.md",
+        content: bulkNote("fx-0102", "Bulk Two"),
+      })}`,
+    );
+    await until(evaluate, outputState, "completed");
+    const bulkTwoPath = join(vault, "inbox", "Bulk Two.md");
+    writeFileSync(bulkTwoPath, "written by the user meanwhile\n");
+    check("panel offers review of the new execution", (await until(evaluate, `${openButton}?.textContent`, "Review changes (2 pending)")) === "Review changes (2 pending)");
+    await evaluate(`${openButton}.click()`);
+    await until(evaluate, `(${position}).startsWith('Change 1 of 2 · 2 pending')`, true);
+    const approveAll = r(".monocle-review-approve-all");
+    check("approve all offered for the session's pending changes", (await evaluate(`${approveAll}?.textContent`)) === "Approve all pending (2)");
+    await evaluate(`${approveAll}.click()`);
+    await until(evaluate, `(${position}).includes('· 0 pending')`, true);
+    const bulkNotice = await until(
+      evaluate,
+      "[...document.querySelectorAll('.notice')].some(n => n.textContent.includes('approve all pending: 1 applied, 0 skipped, 1 conflicted, 0 failed') && n.textContent.includes('conflicted: inbox/Bulk Two.md'))",
+      true,
+    ).catch(() => false);
+    check("approve all reports applied and conflicted changes", bulkNotice === true);
+    check("approve all applied the eligible change", readFileSync(join(vault, "inbox", "Bulk One.md"), "utf8") === bulkNote("fx-0101", "Bulk One"));
+    check("approve all never overwrote the conflicting note", readFileSync(bulkTwoPath, "utf8") === "written by the user meanwhile\n");
+    check("approve all disabled once nothing is pending", (await evaluate(`${approveAll}.disabled`)) === true);
+    const bulkSets = (await (await fetch(new URL("/v1/change-sets", companion.url))).json()).changeSets;
+    check(
+      "approve all left the other execution untouched",
+      bulkSets.length === 2 &&
+        bulkSets[0].counts.applied === 1 && bulkSets[0].counts.conflicted === 1 &&
+        bulkSets[1].counts.applied === 1 && bulkSets[1].counts.rejected === 1 && bulkSets[1].counts.pending === 0,
+      JSON.stringify(bulkSets.map((s) => s.counts)),
+    );
+    await evaluate("app.workspace.getLeavesOfType('monocle-review').forEach((l) => l.detach())");
   }
 
   ws.close();

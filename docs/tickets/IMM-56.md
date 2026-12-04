@@ -40,10 +40,30 @@ Requires: 11 Review session changes in native Obsidian diff view.
 
 ## Offline execution record (local, not synchronized to Linear)
 
-- [ ] Implementation completed
-- [ ] Automated checks passed (record command and outcome)
-- [ ] Acceptance criteria validated
-- [ ] Summary and artifacts committed or handed back for synchronization
+- [x] Implementation completed
+- [x] Automated checks passed (record command and outcome)
+- [x] Acceptance criteria validated
+- [x] Summary and artifacts committed or handed back for synchronization
 
 **Implementation notes:**
 
+- **Contract** (`packages/contracts/src/proposals.ts`):
+  - `POST /v1/executions/{executionId}/approve-pending` (`executionApprovePendingPath`), with body `{changeIds?}` holding the pending changes the user was shown.
+  - It returns `ApprovePendingResponse`: `results` per change (`applied | skipped | conflicted | failed` plus `reasons`) and `counts`.
+- **Core** (`packages/monocle-core/src/proposals/bulk-approval.ts`):
+  - `approvePendingChanges` walks only the execution's own change set and sends each pending change through the existing guarded `ChangeApplier.apply`, so one conflict or failure does not stop the rest.
+  - Rebased successors (`predecessorId`) and pending changes missing from the snapshot are **skipped** and stay pending (D06: they are never implicitly accepted).
+  - A policy refusal is reported as `failed`, and the change stays pending.
+  - Conflicted and failed changes keep their status, and their mutation records keep the reasons, so they remain available for review.
+- **Companion:** the route requires a JSON content-type, returns 403 when writes are off, and returns 200 with an empty result for an execution without changes.
+- **Plugin:**
+  - `ChangeReviewClient.approvePending` and `ReviewSession.approveAllPending()` send the session's pending snapshot and then reload.
+  - `describeBulkApproval` builds the summary.
+  - The review view's **Approve all pending (N)** button shows a sticky Notice with the counts and every change that was not applied, with its reasons.
+- **Tests:**
+  - `packages/monocle-core/test/bulk-approval.test.ts` (4 tests): scoping to the execution, partial results, skipping rebased and late changes, a policy refusal leaving the change pending, and an empty execution.
+  - `test/plugin-companion-review.integration.test.ts` (+2 tests): against a real companion, applied, conflicted and skipped outcomes, the other execution untouched, the summary text, and 403 when writes are off.
+- **Checks:**
+  - `npm ci && npm run check` passed 286/286.
+  - `npm run smoke:obsidian` passed 80/80 (fake CLI, Obsidian 1.8.9). A new IMM-56 section has a second execution propose two notes, one of which already exists on disk. Approve all then reports 1 applied and 1 conflicted, never overwrites the existing note, disables the button, and leaves the IMM-55 execution's counts unchanged.
+- **Not done (non-goals or later):** vault-wide approve-all; a palette command; a "bulk" marker on mutation records.

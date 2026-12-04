@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { startCompanion, type RunningCompanion } from "@monocle/companion";
 import { openIndexService, type IndexService } from "@monocle/core";
-import { ChangeReviewClient, ReviewSession } from "@monocle/obsidian-plugin";
+import { ChangeReviewClient, ReviewSession, describeBulkApproval } from "@monocle/obsidian-plugin";
 
 let work: string;
 let vault: string;
@@ -153,5 +153,61 @@ describe("Obsidian plugin change review → companion", () => {
   it("has nothing to review for an execution that proposed no changes", async () => {
     const { client } = await start();
     expect(await ReviewSession.open(client, "exec-none")).toBeUndefined();
+  });
+
+  it("approves all pending changes of the reviewed execution only and reports each outcome", async () => {
+    const { client, running } = await start();
+    const { modify, create, remove, foreign } = seed(running);
+    const session = (await ReviewSession.open(client, "exec-1"))!;
+    const edited = `${read(ADA)}\nEdited in Obsidian meanwhile.\n`;
+    writeFileSync(join(vault, ADA), edited);
+    const late = running.proposals.propose({
+      executionId: "exec-1",
+      operation: "create",
+      path: "inbox/Late.md",
+      base: { content: null },
+      patch: { format: "replace", content: note("fx-0102", "Late") },
+      risk: "high",
+    });
+
+    const result = await session.approveAllPending();
+
+    expect(result).toMatchObject({
+      ok: true,
+      response: {
+        executionId: "exec-1",
+        counts: { applied: 2, skipped: 1, conflicted: 1, failed: 0 },
+        results: [
+          { changeId: modify.id, outcome: "conflicted" },
+          { changeId: create.id, outcome: "applied" },
+          { changeId: remove.id, outcome: "applied" },
+          { changeId: late.id, outcome: "skipped" },
+        ],
+      },
+    });
+    expect(describeBulkApproval(result).split("\n")).toEqual([
+      "Monocle: approve all pending: 2 applied, 1 skipped, 1 conflicted, 0 failed",
+      `conflicted: ${ADA} (${ADA} changed since the proposal was made)`,
+      "skipped: inbox/Late.md (proposed after the review started; review it individually)",
+    ]);
+    expect(session.changes.map((c) => c.status)).toEqual(["conflicted", "applied", "applied", "pending"]);
+    expect(read(ADA)).toBe(edited);
+    expect(read("inbox/Harbor.md")).toBe(note("fx-0100", "Harbor"));
+    expect(() => read("Home.md")).toThrow();
+    expect(() => read("inbox/Late.md")).toThrow();
+    expect(running.proposals.getChange(foreign.id)?.status).toBe("pending");
+    expect(() => read("inbox/Other.md")).toThrow();
+  });
+
+  it("reports the companion's refusal of approve all when managed writes are off", async () => {
+    const { client, running } = await start(false);
+    seed(running);
+    const session = (await ReviewSession.open(client, "exec-1"))!;
+
+    const result = await session.approveAllPending();
+
+    expect(result).toMatchObject({ ok: false, status: 403, code: "not_permitted" });
+    expect(describeBulkApproval(result)).toMatch(/^Monocle: approve all pending failed: managed writes are not enabled/);
+    expect(session.changes.map((c) => c.status)).toEqual(["pending", "pending", "pending"]);
   });
 });

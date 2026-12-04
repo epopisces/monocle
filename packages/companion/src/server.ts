@@ -22,6 +22,8 @@ import {
   isLoopbackHostname,
   isTerminalExecutionEvent,
   parseExecutionRequest,
+  type ApprovePendingRequest,
+  type ApprovePendingResponse,
   type ChangeDecisionResponse,
   type ChangeRejectionCode,
   type ChangeSetListResponse,
@@ -42,6 +44,7 @@ import {
   EXECUTION_TOKEN_ENV,
   MutationLog,
   ProposalStore,
+  approvePendingChanges,
   conversationTitle,
   type IndexService,
   type WritePolicy,
@@ -92,6 +95,7 @@ export interface RunningCompanion {
 /** UTF-16 prompt and context limits times the worst-case UTF-8 expansion, plus JSON overhead. */
 const MAX_BODY_BYTES = (MAX_PROMPT_LENGTH + MAX_CONTEXT_LENGTH) * 4 + 64_000;
 const CANCEL_PATH = new RegExp(`^${EXECUTIONS_PATH}/([^/]+)/cancel$`);
+const APPROVE_PENDING_PATH = new RegExp(`^${EXECUTIONS_PATH}/([^/]+)/approve-pending$`);
 const CONVERSATION_PATH = new RegExp(`^${CONVERSATIONS_PATH}/([^/]+)$`);
 const CHANGE_SET_PATH = new RegExp(`^${CHANGE_SETS_PATH}/([^/]+)$`);
 const CHANGE_DECISION_PATH = new RegExp(`^${CHANGES_PATH}/([^/]+)/(apply|reject)$`);
@@ -261,6 +265,33 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
       const status = err.code === "invalid_change" ? 409 : REJECTION_STATUS[err.code];
       sendJson(res, status, { error: { code: err.code, message: err.message } });
     }
+  }
+
+  /** IMM-56: approves the pending changes of one execution only; the body may carry the user's reviewed snapshot. */
+  async function approvePending(req: IncomingMessage, res: ServerResponse, executionId: string): Promise<void> {
+    if (!/^application\/json\b/i.test(req.headers["content-type"] ?? "")) {
+      req.resume();
+      return sendJson(res, 415, { error: { code: "invalid_change", message: "content-type must be application/json" } });
+    }
+    let body: unknown;
+    try {
+      const text = await readBody(req);
+      body = text.trim() === "" ? {} : JSON.parse(text);
+    } catch {
+      return sendJson(res, 400, { error: { code: "invalid_change", message: "request body is not valid JSON" } });
+    }
+    const changeIds = (body as ApprovePendingRequest | null)?.changeIds;
+    if (
+      typeof body !== "object" ||
+      body === null ||
+      (changeIds !== undefined && (!Array.isArray(changeIds) || !changeIds.every((id) => typeof id === "string")))
+    ) {
+      return sendJson(res, 400, { error: { code: "invalid_change", message: "changeIds must be an array of change IDs" } });
+    }
+    const result = approvePendingChanges({ applier: changes!, proposals }, executionId, {
+      ...(changeIds !== undefined && { changeIds }),
+    });
+    sendJson(res, 200, result satisfies ApprovePendingResponse);
   }
 
   async function proposeChange(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -448,7 +479,8 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
       return;
     }
     const decision = req.method === "POST" ? CHANGE_DECISION_PATH.exec(path) : null;
-    if ((req.method === "POST" && path === CHANGES_PATH) || decision) {
+    const approveAll = req.method === "POST" ? APPROVE_PENDING_PATH.exec(path) : null;
+    if ((req.method === "POST" && path === CHANGES_PATH) || decision || approveAll) {
       const failed = (err: unknown) => {
         if (!res.headersSent) sendJson(res, 500, { error: { code: "invalid_change", message: String(err) } });
         else res.destroy();
@@ -457,6 +489,7 @@ export async function startCompanion(options: CompanionOptions = {}): Promise<Ru
         req.resume();
         return sendJson(res, 403, { error: { code: "not_permitted", message: "managed writes are not enabled in this companion" } });
       }
+      if (approveAll) return void approvePending(req, res, decodeURIComponent(approveAll[1]!)).catch(failed);
       if (!decision) return void proposeChange(req, res).catch(failed);
       const changeId = decodeURIComponent(decision[1]!);
       if (!proposals.getChange(changeId)) {

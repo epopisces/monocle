@@ -28,9 +28,12 @@ export {
   ChangeReviewClient,
   ReviewSession,
   reviewDocuments,
+  describeBulkApproval,
+  type BulkApprovalResult,
   type ChangeReviewClientOptions,
   type ReviewDecision,
   type ReviewDocuments,
+  type ReviewRefusal,
 } from "./review-session.js";
 export { CommandRunner, type CommandInvocation, type CommandOutcome, type CommandRunnerOptions } from "./command-runner.js";
 

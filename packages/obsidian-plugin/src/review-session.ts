@@ -3,6 +3,9 @@ import {
   changeApplyPath,
   changeRejectPath,
   changeSetPath,
+  executionApprovePendingPath,
+  type ApprovePendingRequest,
+  type ApprovePendingResponse,
   type ChangeDecisionResponse,
   type ChangeOutcome,
   type ChangeProposal,
@@ -18,7 +21,35 @@ import type { FetchLike } from "./execution-client.js";
  */
 export type ReviewDecision =
   | { readonly ok: true; readonly outcome: ChangeOutcome; readonly reasons: readonly string[]; readonly change: ChangeProposal }
-  | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
+  | ReviewRefusal;
+
+export interface ReviewRefusal {
+  readonly ok: false;
+  readonly status: number;
+  readonly code: string;
+  readonly message: string;
+}
+
+/** Result of "Approve all pending": per-change outcomes, or the companion's refusal (e.g. 403 writes off). */
+export type BulkApprovalResult = { readonly ok: true; readonly response: ApprovePendingResponse } | ReviewRefusal;
+
+async function readJson(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch {
+    return undefined;
+  }
+}
+
+function refusal(status: number, body: unknown): ReviewRefusal {
+  const error = (body as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
+  return {
+    ok: false,
+    status,
+    code: typeof error?.code === "string" ? error.code : "http_error",
+    message: typeof error?.message === "string" ? error.message : `companion returned HTTP ${status}`,
+  };
+}
 
 export interface ChangeReviewClientOptions {
   readonly endpoint: string;
@@ -58,6 +89,17 @@ export class ChangeReviewClient {
     return this.getJson<ChangeSet>(changeSetPath(id));
   }
 
+  /** Asks the companion to approve the pending changes of one execution (IMM-56). Never throws for refusals. */
+  async approvePending(executionId: string, changeIds?: readonly string[]): Promise<BulkApprovalResult> {
+    const res = await this.fetch(new URL(executionApprovePendingPath(executionId), this.endpoint).href, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(changeIds ? ({ changeIds } satisfies ApprovePendingRequest) : {}),
+    });
+    const body = await readJson(res);
+    return res.ok ? { ok: true, response: body as ApprovePendingResponse } : refusal(res.status, body);
+  }
+
   /** Asks the companion to apply (guarded) or reject one change. Never throws for refusals. */
   async decide(changeId: string, decision: "apply" | "reject"): Promise<ReviewDecision> {
     const path = decision === "apply" ? changeApplyPath(changeId) : changeRejectPath(changeId);
@@ -66,23 +108,12 @@ export class ChangeReviewClient {
       headers: { "content-type": "application/json" },
       body: "{}",
     });
-    let body: unknown;
-    try {
-      body = await res.json();
-    } catch {
-      body = undefined;
-    }
+    const body = await readJson(res);
     if (res.ok) {
       const decided = body as ChangeDecisionResponse;
       return { ok: true, outcome: decided.outcome, reasons: decided.reasons, change: decided.change };
     }
-    const error = (body as { error?: { code?: unknown; message?: unknown } } | undefined)?.error;
-    return {
-      ok: false,
-      status: res.status,
-      code: typeof error?.code === "string" ? error.code : "http_error",
-      message: typeof error?.message === "string" ? error.message : `companion returned HTTP ${res.status}`,
-    };
+    return refusal(res.status, body);
   }
 
   private async getJson<T>(path: string): Promise<T | undefined> {
@@ -94,6 +125,23 @@ export class ChangeReviewClient {
     if (!res.ok) throw new Error(`companion returned HTTP ${res.status}`);
     return (await res.json()) as T;
   }
+}
+
+/**
+ * User-facing summary of "Approve all pending": the counts, then every change that was not applied with its
+ * reasons, so conflicts and failures stay visible for review.
+ */
+export function describeBulkApproval(result: BulkApprovalResult): string {
+  if (!result.ok) return `Monocle: approve all pending failed: ${result.message}`;
+  const { counts, results } = result.response;
+  if (results.length === 0) return "Monocle: no pending changes to approve.";
+  const lines = [
+    `Monocle: approve all pending: ${counts.applied} applied, ${counts.skipped} skipped, ${counts.conflicted} conflicted, ${counts.failed} failed`,
+  ];
+  for (const r of results) {
+    if (r.outcome !== "applied") lines.push(`${r.outcome}: ${r.path}${r.reasons.length > 0 ? ` (${r.reasons.join("; ")})` : ""}`);
+  }
+  return lines.join("\n");
 }
 
 /** Old and new text of a change: a created note has no old text, a deleted note no new text. */
@@ -177,6 +225,17 @@ export class ReviewSession {
 
   reject(): Promise<ReviewDecision> {
     return this.decide("reject");
+  }
+
+  /**
+   * "Approve all pending" for this execution only. Sends the pending changes this session has shown, so changes
+   * proposed since the last load are skipped rather than implicitly accepted; then reloads the change set.
+   */
+  async approveAllPending(): Promise<BulkApprovalResult> {
+    const shown = this.set.changes.filter((c) => c.status === "pending").map((c) => c.id);
+    const result = await this.client.approvePending(this.set.executionId, shown);
+    await this.reload();
+    return result;
   }
 
   private async decide(decision: "apply" | "reject"): Promise<ReviewDecision> {
